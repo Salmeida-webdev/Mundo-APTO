@@ -43,10 +43,10 @@ test('cada corretor só consulta a própria carteira; SDR e gestão consultam to
 });
 
 test('perfis recebem somente os campos editáveis previstos', () => {
-  assert.deepEqual(plain(domain.editableFields(users[0], leads[0], false)), ['name', 'phone', 'developmentId', 'notes']);
+  assert.deepEqual(plain(domain.editableFields(users[0], leads[0], false)), ['name', 'phone', 'developmentId', 'notes', 'urgent']);
   assert.deepEqual(plain(domain.editableFields(users[2], leads[0], false)), ['sdrFeedback', 'status']);
   assert.deepEqual(plain(domain.editableFields(users[2], null, true)), ['name', 'phone', 'developmentId', 'notes', 'brokerId']);
-  assert.deepEqual(plain(domain.editableFields(users[3], leads[0], false)), ['name', 'phone', 'developmentId', 'notes', 'sdrFeedback', 'status', 'brokerId']);
+  assert.deepEqual(plain(domain.editableFields(users[3], leads[0], false)), ['name', 'phone', 'developmentId', 'notes', 'sdrFeedback', 'status', 'brokerId', 'sdrId', 'urgent']);
 });
 
 test('validação rejeita tentativa de alterar campo reservado a outro perfil', () => {
@@ -178,4 +178,13 @@ test('paginação limita a 100 linhas e calcula total e página', () => {
   assert.equal(page.pageSize, 100);
   assert.equal(page.total, 240);
   assert.equal(page.items.length, 40);
+});
+
+test('SDR acessa sua base e a carteira legada ainda não distribuída', () => {
+  assert.equal(domain.canReadLead(users[2], {...leads[0],sdrId:'U3'}),true);
+  assert.equal(domain.canReadLead(users[2], {...leads[0],sdrId:'outro'}),false);
+  assert.equal(domain.canReadLead(users[2], {...leads[0],sdrId:''}),true);
+  assert.equal(domain.validateLeadInput(users[2],{status:'Em contato'}, {...leads[0],sdrId:'outro'},{isCreate:false}).ok,false);
+  assert.equal(domain.validateLeadInput(users[0],{urgent:true,sdrId:'U3',name:'Novo',phone:'11999990000',developmentId:'E1'},null,{isCreate:true}).ok,true);
+  assert.equal(domain.validateLeadInput(users[0],{sdrId:'outro'},leads[0],{isCreate:false}).ok,false);
 });

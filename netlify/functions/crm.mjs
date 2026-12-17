@@ -17,7 +17,7 @@ const ALLOWED_METHODS = new Set([
   'apiListCommissionDocuments', 'apiCreateCommissionReceipt', 'apiCreateCommissionDocument',
   'apiPrepareCommissionDocumentUpload', 'apiConfirmCommissionDocumentUpload', 'apiConfirmCommissionReceiptUpload', 'apiConfirmCommissionReceiptSigned',
   'apiUpdateCommissionPayment', 'apiArchiveCommissionDocument', 'apiRestoreCommissionDocument', 'apiGetCommissionDocument',
-  'apiListArchivedLeads', 'apiArchiveLead', 'apiRestoreLead',
+  'apiListArchivedLeads', 'apiArchiveLead', 'apiRestoreLead', 'apiAssignUnassignedLeads',
   'apiListArchivedUsers', 'apiArchiveUser', 'apiRestoreUser',
   'apiResetUserPassword', 'apiApplySharedTemporaryPassword', 'apiListDevelopments',
   'apiSaveDevelopment', 'apiPreviewLeadImport', 'apiImportLeads', 'apiExportLeads', 'apiExportReport', 'apiSaveFollowupDays',
@@ -29,7 +29,7 @@ const ALLOWED_METHODS = new Set([
   'apiListComplaints', 'apiCreateComplaint', 'apiUpdateComplaint', 'apiGetSalesHealthDashboard'
 ]);
 const MUTATING_METHODS = new Set([
-  'apiChangePassword', 'apiSaveFollowupDays', 'apiSaveLead', 'apiArchiveLead', 'apiRestoreLead',
+  'apiChangePassword', 'apiSaveFollowupDays', 'apiSaveLead', 'apiArchiveLead', 'apiRestoreLead', 'apiAssignUnassignedLeads',
   'apiAddLeadAttempt', 'apiFlagPhoneIncorrect', 'apiSaveSale', 'apiAddSaleReceipt', 'apiVoidSaleReceipt',
   'apiSaveBrokerProfile', 'apiSaveContract', 'apiGenerateContract', 'apiCreateContractUpload',
   'apiConfirmContractSigned', 'apiSaveContractTemplate', 'apiSaveDevelopment', 'apiImportLeads',
@@ -263,7 +263,7 @@ function mapLead(row, users, developments) {
   return {
     id: row.id, name: row.name, phone: row.phone, developmentId: row.development_id,
     developmentName: development ? development.name : '', notes: row.notes || '', sdrFeedback: row.sdr_feedback || '',
-    status: row.status, brokerId: row.broker_id, brokerName: broker ? broker.name : 'Corretor inativo',
+    status: row.status, sdrId: row.sdr_id || '', urgent: row.urgent === true, brokerId: row.broker_id, brokerName: broker ? broker.name : 'Corretor inativo',
     createdAt: row.created_at, createdBy: row.created_by, updatedAt: row.updated_at,
     updatedBy: row.updated_by, sdrUpdatedAt: row.sdr_updated_at || '', sdrUpdatedBy: row.sdr_updated_by || '',
     sdrStatusUpdatedAt: row.sdr_status_updated_at || '',
@@ -277,7 +277,7 @@ function mapLead(row, users, developments) {
 }
 function leadToDb(values) {
   const out = {};
-  const fields = { name: 'name', phone: 'phone', developmentId: 'development_id', notes: 'notes', sdrFeedback: 'sdr_feedback', status: 'status', brokerId: 'broker_id' };
+  const fields = { name: 'name', phone: 'phone', developmentId: 'development_id', notes: 'notes', sdrFeedback: 'sdr_feedback', status: 'status', brokerId: 'broker_id', sdrId: 'sdr_id', urgent: 'urgent' };
   Object.keys(fields).forEach((key) => { if (Object.prototype.hasOwnProperty.call(values, key)) out[fields[key]] = values[key]; });
   return out;
 }
@@ -436,7 +436,9 @@ async function apiRefresh(refreshToken) {
   }
   let newSession;
   try { newSession = await authRequest('token?grant_type=refresh_token', { method: 'POST', body: { refresh_token: String(refreshToken) } }); }
-  catch (_) {
+  catch (error) {
+    if (!(error instanceof HttpError) || error.status >= 500 || error.status === 429) throw new HttpError(502, 'Não foi possível renovar a sessão agora. Tente novamente.');
+    if (![400,401].includes(error.status)) throw error;
     await dbRequest('crm_sessions', { method: 'DELETE', query: { refresh_token_hash: `eq.${oldHash}` } }).catch(() => null);
     throw new HttpError(401, 'Sessão expirada. Entre novamente.');
   }
@@ -497,14 +499,14 @@ async function apiGetReferenceData(token) {
   const actor = await verifyActor(token, true);
   const [developments, users] = await Promise.all([
     dbRequest('crm_developments', { query: { select: 'id,name,active', active: 'eq.true', order: 'name.asc' } }),
-    isAdmin(actor) || actor.role === 'SDR' || isConfiguredOperationsManager(actor) ? listAll('crm_users', { select: '*' }) : Promise.resolve([])
+    isAdmin(actor) || actor.role === 'SDR' || actor.role === 'Corretor' || isConfiguredOperationsManager(actor) ? listAll('crm_users', { select: '*' }) : Promise.resolve([])
   ]);
   return {
     systemName: CRM_CONFIG.systemName, user: publicUser(await getProfile(actor.id)), statuses: CRM_CONFIG.statuses,
     realtime: { url: env().url, publishableKey: env().publishableKey },
     repassStatuses: CRM_CONFIG.repassStatuses,
     developments: (developments || []).map((item) => ({ id: item.id, name: item.name, active: item.active })),
-    brokers: (users || []).map(mapUser).filter((item) => item.role === 'Corretor' && !item.deletedAt).map((item) => ({ id: item.id, name: item.name, email: item.email, role: item.role, active: item.active })),
+    brokers: (users || []).map(mapUser).filter((item) => item.role === 'Corretor' && !item.deletedAt && (actor.role !== 'Corretor' || item.id === actor.id)).map((item) => ({ id: item.id, name: item.name, email: item.email, role: item.role, active: item.active })),
     sdrs: (users || []).map(mapUser).filter((item) => item.role === 'SDR' && item.active && !item.deletedAt).map((item) => ({ id: item.id, name: item.name })),
     managers: (users || []).map(mapUser).filter((item) => ['Gerente','Administrador'].includes(item.role) && item.active && !item.deletedAt).map((item) => ({ id: item.id, name: item.name, role: item.role })),
     sharedTemporaryPasswordAvailable: isAdmin(actor) && !((await dbRequest('crm_settings', { query: { select: 'key', key: 'eq.shared_temporary_password_applied', limit: 1 } })) || []).length
@@ -748,16 +750,36 @@ async function loadOperationsSnapshot(actor, filters = {}) {
     : [];
   const uniqueEntryRows = [...new Map([...(entryRows || []), ...(previousEntryRows || []), ...(goalActualRows || [])].map((row) => [String(row.id), row])).values()];
   const adjustedEntryRows = await applyCancelledSalesToProduction(uniqueEntryRows);
-  const adjustedByEntryId = new Map(adjustedEntryRows.map((row) => [String(row.id), row]));
-  const currentEntryRows = (entryRows || []).map((row) => adjustedByEntryId.get(String(row.id)) || row);
-  const previousAdjustedEntryRows = (previousEntryRows || []).map((row) => adjustedByEntryId.get(String(row.id)) || row);
-  const goalActualAdjustedRows = (goalActualRows || []).map((row) => adjustedByEntryId.get(String(row.id)) || row);
+  const firstDate = [range.start, range.previousStart, range.goalStart].filter(Boolean).sort()[0];
+  const lastDate = [range.end, range.previousEnd, goalActualEnd].filter(Boolean).sort().at(-1);
+  const registeredSales = await listAll('crm_sales', rangeQuery('sold_at', firstDate, lastDate));
+  const overlay = registeredSalesProductionOverlay(adjustedEntryRows, registeredSales);
+  const within = (start, end) => overlay.filter((row) => row.work_date >= start && row.work_date <= end);
+  const currentEntryRows = within(range.start, range.end);
+  const previousAdjustedEntryRows = within(range.previousStart, range.previousEnd);
+  const goalActualAdjustedRows = range.goalCycle ? within(range.goalStart, goalActualEnd) : [];
   const users = userRows.map(mapUser);
   const scopeEntries = currentEntryRows.filter((row) => !brokerFilter || String(row.broker_id) === String(brokerFilter));
   const scopeAttendance = (attendanceRows || []).filter((row) => !attendanceBrokerFilter || String(row.broker_id) === String(attendanceBrokerFilter));
   const previousEntries = previousAdjustedEntryRows.filter((row) => !brokerFilter || String(row.broker_id) === String(brokerFilter));
   const previousAttendance = (previousAttendanceRows || []).filter((row) => !attendanceBrokerFilter || String(row.broker_id) === String(attendanceBrokerFilter));
   const current = summarizeOperations(scopeEntries, scopeAttendance, users, range.start, range.end, brokerFilter);
+  // Financial values are visible to finance management and to each broker
+  // for their own sales only.
+  const canSeeVgv = access === 'broker' || isFinanceManager(actor);
+  let vgv = null;
+  if (canSeeVgv) {
+    const byBroker = new Map(); vgv = 0;
+    for (const sale of registeredSales || []) {
+      if (sale.sold_at < range.start || sale.sold_at > range.end || salesIsCancelled(sale) ||
+          (brokerFilter && String(sale.broker_id) !== brokerFilter)) continue;
+      const amount = Number(sale.unit_value || 0);
+      vgv += amount; byBroker.set(String(sale.broker_id), (byBroker.get(String(sale.broker_id)) || 0) + amount);
+    }
+    current.byBroker.forEach((broker) => { broker.vgv = Math.round((byBroker.get(String(broker.id)) || 0) * 100) / 100; });
+    vgv = Math.round(vgv * 100) / 100;
+  }
+
   const previous = summarizeOperations(previousEntries, previousAttendance, users, range.previousStart, range.previousEnd, brokerFilter);
   const visibleGoals = (goalRows || []).filter((goal) => !brokerFilter || String(goal.broker_id) === String(brokerFilter));
   const exactGoalCycle=['week','month'].includes(range.period)&&!filters.dateFrom&&!filters.dateTo;
@@ -772,15 +794,17 @@ async function loadOperationsSnapshot(actor, filters = {}) {
   const goalActualByBroker = new Map();
   goalActualAdjustedRows.forEach((row) => {
     const id = String(row.broker_id);
-    const totals = goalActualByBroker.get(id) || { prospections: 0, visits: 0, sales: 0 };
+    const totals = goalActualByBroker.get(id) || { prospections: 0, visits: 0, sales: 0, appointments: 0, folders: 0 };
     totals.prospections += Number(row.prospecting_count || 0);
     totals.visits += Number(row.visit_count || 0);
     totals.sales += Number(row.sale_count || 0);
+    totals.appointments += Number(row.appointment_count || 0);
+    totals.folders += Number(row.folder_count || 0);
     goalActualByBroker.set(id, totals);
   });
   const goals = current.byBroker.map((broker) => {
     const metricGoals = {};
-    for (const metricId of ['prospections','visits','sales']) {
+    for (const metricId of ['prospections','visits','sales','appointments','folders']) {
       const goal = visibleGoals.find((item) => String(item.broker_id) === String(broker.id) && item.metric === metricId);
       const target = goal ? Number(goal.target_count) : null;
       const actual = Number((goalActualByBroker.get(String(broker.id)) || {})[metricId] || 0);
@@ -803,6 +827,7 @@ async function loadOperationsSnapshot(actor, filters = {}) {
   return {
     period: { start: range.start, end: range.end, label: range.label, periodType: range.period, previousStart: range.previousStart, previousEnd: range.previousEnd, goalCycle: range.goalCycle, goalStart: range.goalStart, goalEnd: range.goalEnd },
     totals: current.totals,
+    vgv,
     byBroker: current.byBroker,
     ranking: publicRanking,
     daily: current.daily,
@@ -995,7 +1020,7 @@ async function apiSaveAppointment(token, payload = {}) {
   let lead = null;
   if (leadId) {
     if (!isUuid(leadId)) return { ok: false, message: 'Cliente vinculado inválido.' };
-    const leadRows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,deleted_at', id: `eq.${leadId}`, limit: 1 } });
+    const leadRows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,sdr_id,deleted_at', id: `eq.${leadId}`, limit: 1 } });
     lead = Array.isArray(leadRows) ? leadRows[0] || null : null;
     if (!lead || lead.deleted_at) return { ok: false, message: 'O cliente vinculado não está ativo no CRM.' };
     if (!brokerId && managerCanSeeAllSchedules(actor)) brokerId = String(lead.broker_id || '');
@@ -1184,6 +1209,28 @@ async function applyCancelledSalesToProduction(entries) {
     return { ...row, reported_sale_count: reported, linked_cancelled_sales: linkedCancelled, sale_count: Math.max(0, reported - linkedCancelled) };
   });
 }
+// Registered sales supply the missing quantity for each broker/day. Manual
+// counts already covering those sales are retained without double counting.
+function registeredSalesProductionOverlay(entries, sales) {
+  const result = [...(entries || [])];
+  const counts = new Map();
+  for (const row of result) {
+    const key = String(row.broker_id) + '|' + String(row.work_date);
+    counts.set(key, (counts.get(key) || 0) + Number(row.sale_count || 0));
+  }
+  const registered = new Map();
+  for (const sale of sales || []) {
+    if (salesIsCancelled(sale)) continue;
+    const key = String(sale.broker_id) + '|' + String(sale.sold_at);
+    const item = registered.get(key) || { broker_id: sale.broker_id, work_date: sale.sold_at, count: 0 };
+    item.count++; registered.set(key, item);
+  }
+  for (const [key, item] of registered) {
+    const missing = Math.max(0, item.count - (counts.get(key) || 0));
+    if (missing) result.push({ id: 'registered:' + key, broker_id: item.broker_id, work_date: item.work_date, sale_count: missing });
+  }
+  return result;
+}
 function normalizeProductionSaleDays(days) {
   const unique = new Map();
   (Array.isArray(days) ? days : []).forEach((item) => {
@@ -1343,8 +1390,7 @@ async function apiSaveProduction(token, payload = {}) {
   const workDate = String(payload.workDate || '').trim();
   const today = operationDateString(now());
   if (!isValidDateOnly(workDate) || workDate > today) return { ok: false, message: 'Informe uma data válida, até o dia de hoje.' };
-  const monthStart = today.slice(0, 7) + '-01';
-  if (access === 'broker' && workDate < monthStart) return { ok: false, message: 'Corretores podem registrar ou corrigir lançamentos somente dentro do mês vigente.' };
+  
   const values = productionValues(payload);
   const stamp = now();
   let beforeRow = null; let saved;
@@ -1423,7 +1469,7 @@ async function apiSaveOperationGoal(token, payload = {}) {
   const referenceDate = String(payload.referenceDate || '').trim();
   const target = parseOperationCount(payload.target, 'Meta');
   if (target < 1) return { ok: false, message: 'A meta precisa ser maior que zero.' };
-  if (!['prospections','visits','sales'].includes(metric)) return { ok: false, message: 'Indicador de meta inválido.' };
+  if (!['prospections','visits','sales','appointments','folders'].includes(metric)) return { ok: false, message: 'Indicador de meta inválido.' };
   if (!['weekly','monthly'].includes(cycle)) return { ok: false, message: 'Selecione o ciclo semanal ou mensal.' };
   if (!isValidDateOnly(referenceDate)) return { ok: false, message: 'Informe uma data de referência válida.' };
   let startsOn; let endsOn;
@@ -1465,7 +1511,7 @@ async function apiSaveOperationGoalsBatch(token, payload = {}) {
   for (const broker of brokers) {
     const entry = byId.get(String(broker.id));
     const metrics = entry && entry.targets && typeof entry.targets === 'object' ? entry.targets : {};
-    for (const [metric, key] of [['prospections','prospections'],['visits','visits'],['sales','sales']]) {
+    for (const [metric, key] of [['prospections','prospections'],['visits','visits'],['sales','sales'],['appointments','appointments'],['folders','folders']]) {
       const target = parseOperationCount(metrics[key], `Meta de ${key}`);
       if (target < 1) return { ok: false, message: `A meta de ${key} para ${broker.name} deve ser maior que zero.` };
       goals.push({ broker_id: broker.id, metric, cycle, starts_on: startsOn, ends_on: endsOn, target_count: target });
@@ -1691,7 +1737,8 @@ async function apiExportOperationsReport(token, filters = {}) {
     corretor: broker.name, prospeccoes: broker.prospections, interacoes: broker.interactions,
     agendamentos: broker.appointments, visitas: broker.visits,
     vendas: (salesByBroker.get(String(broker.id)) || {}).reported || 0,
-    vendasValidas: (salesByBroker.get(String(broker.id)) || {}).valid || 0,
+    vendasValidas: broker.sales,
+    ...(broker.vgv === undefined ? {} : { vgv: broker.vgv }),
     vendasCanceladasVinculadas: (salesByBroker.get(String(broker.id)) || {}).cancelled || 0,
     pastas: broker.folders,
     frequencia_total: broker.attendance, frequencia_manha: broker.morning,
@@ -1714,7 +1761,7 @@ async function apiExportOperationsReport(token, filters = {}) {
 
 async function apiListLeads(token, filters, page, pageSize, segment = 'all') {
   const actor = await verifyActor(token);
-  const [context, staleBusinessDays, attemptRows] = await Promise.all([loadLeadContext(), getFollowupBusinessDays(), listAll('crm_lead_attempts', { select: 'lead_id,attempt_number' })]);
+  const [context, staleBusinessDays, attemptRows] = await Promise.all([loadLeadContext({ includeArchived: actor.role === 'SDR' }), getFollowupBusinessDays(), listAll('crm_lead_attempts', { select: 'lead_id,attempt_number' })]);
   const attemptCounts = new Map();
   (attemptRows || []).forEach((row) => attemptCounts.set(String(row.lead_id), (attemptCounts.get(String(row.lead_id)) || 0) + 1));
   const options = { today: now(), staleBusinessDays };
@@ -1725,14 +1772,18 @@ async function apiListLeads(token, filters, page, pageSize, segment = 'all') {
     : !closedLeadStatuses.has(String(lead.status || '')));
   if (segment === 'new' || segment === 'followed') {
     if (!(actor.role === 'SDR' || isAdmin(actor))) throw new HttpError(403, 'Acesso restrito ao SDR e à gestão.');
-    found = found.filter((lead) => segment === 'new' ? !lead.sdrStatusUpdatedAt : (attemptCounts.get(String(lead.id)) || 0) > 0);
+    found = found.filter((lead) => segment === 'new' ? !lead.sdrStatusUpdatedAt : Boolean(lead.sdrStatusUpdatedAt) || (attemptCounts.get(String(lead.id)) || 0) > 0);
   }
-  found.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  found = found.filter((lead) => !lead.deletedAt);
+  found.sort((a, b) => Number(b.urgent) - Number(a.urgent) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const enriched = found.map((lead) => {
     const info = CrmDomain.staleInfo(lead, options.today, options.staleBusinessDays);
     const contactAttempts = attemptCounts.get(String(lead.id)) || 0;
     return Object.assign({}, lead, { contactAttempts, staleBusinessDays: info.businessDays, isStale: info.stale, isNewForSdr: !lead.sdrStatusUpdatedAt });
   });
+  if (actor.role === 'SDR' && segment === 'all' && !Object.values(filters || {}).some(Boolean)) {
+    context.leads.filter((lead) => lead.deletedAt && CrmDomain.canReadLead(actor, lead)).forEach((lead) => enriched.push({ id: lead.id, deletedAt: lead.deletedAt, deleted: true }));
+  }
   return { ...CrmDomain.paginate(enriched, page, pageSize), staleBusinessDays };
 }
 
@@ -1745,11 +1796,12 @@ async function apiListArchivedLeads(token, filters, page, pageSize) {
 }
 
 async function apiArchiveLead(token, leadId) {
-  const actor = await verifyActor(token); requireAdmin(actor);
+  const actor = await verifyActor(token);
+  if (!isAdmin(actor) && actor.role !== 'Corretor') throw new HttpError(403, 'Acesso restrito.');
   if (!isUuid(leadId)) return { ok: false, message: 'Cliente inválido.' };
-  const rows = await dbRequest('crm_leads', { query: { select: 'id,name,deleted_at', id: `eq.${String(leadId)}`, limit: 1 } });
+  const rows = await dbRequest('crm_leads', { query: { select: 'id,name,broker_id,deleted_at', id: `eq.${String(leadId)}`, limit: 1 } });
   const lead = Array.isArray(rows) ? rows[0] : null;
-  if (!lead) return { ok: false, message: 'Cliente não encontrado.' };
+  if (!lead || (!isAdmin(actor) && String(lead.broker_id) !== String(actor.id))) throw new HttpError(403, 'Cliente não encontrado ou sem permissão.');
   if (lead.deleted_at) return { ok: false, message: 'Este cliente já está na lista de excluídos.' };
   const stamp = now();
   const updated = await dbRequest('crm_leads', { method: 'PATCH', query: { id: `eq.${String(leadId)}`, deleted_at: 'is.null' }, prefer: 'return=representation', body: { deleted_at: stamp, deleted_by: actor.id } });
@@ -1758,10 +1810,33 @@ async function apiArchiveLead(token, leadId) {
   return { ok: true, message: 'Cliente excluído da carteira. O cadastro e o histórico foram preservados e podem ser restaurados pela gestão.' };
 }
 
-async function apiRestoreLead(token, leadId) {
+// Management can distribute unassigned legacy contacts by broker in batches.
+// The null condition also prevents overwriting concurrent assignments.
+async function apiAssignUnassignedLeads(token, payload = {}) {
   const actor = await verifyActor(token); requireAdmin(actor);
+  const brokerId = String(payload.brokerId || ''); const sdrId = String(payload.sdrId || '');
+  if (!isUuid(brokerId) || !isUuid(sdrId)) return { ok: false, message: 'Selecione um corretor e um SDR válidos.' };
+  const users = await listAll('crm_users', { select: 'id,role,active,deleted_at' });
+  if (!users.some((u) => u.id === brokerId && u.role === 'Corretor' && u.active && !u.deleted_at) ||
+      !users.some((u) => u.id === sdrId && u.role === 'SDR' && u.active && !u.deleted_at))
+    return { ok: false, message: 'Selecione um corretor e um SDR ativos.' };
+  const leads = await listAll('crm_leads', { select: 'id', broker_id: `eq.${brokerId}`, sdr_id: 'is.null', deleted_at: 'is.null', order: 'created_at.asc,id.asc' });
+  const batch = leads.slice(0, 500).map((lead) => lead.id).filter(isUuid);
+  if (payload.confirmCount === undefined) return { ok: true, total: leads.length, count: batch.length };
+  if (Number(payload.confirmCount) !== batch.length || !batch.length) return { ok: false, message: 'A carteira mudou. Consulte a quantidade novamente.' };
+  const updated = await dbRequest('crm_leads', { method: 'PATCH',
+    query: { id: `in.(${batch.join(',')})`, broker_id: `eq.${brokerId}`, sdr_id: 'is.null', deleted_at: 'is.null' },
+    prefer: 'return=representation', body: { sdr_id: sdrId, updated_at: now(), updated_by: actor.id } });
+  const ids = (updated || []).map((lead) => lead.id);
+  if (ids.length) await audit(actor, 'lead.sdr.bulk_assign', 'lead_assignment', brokerId, ['sdrId'], {}, { sdrId, leadIds: ids });
+  return { ok: true, count: ids.length, message: `${ids.length} contato(s) atribuído(s) ao SDR.` };
+}
+
+async function apiRestoreLead(token, leadId) {
+  const actor = await verifyActor(token);
+  requireAdmin(actor);
   if (!isUuid(leadId)) return { ok: false, message: 'Cliente inválido.' };
-  const rows = await dbRequest('crm_leads', { query: { select: 'id,name,deleted_at', id: `eq.${String(leadId)}`, deleted_at: 'not.is.null', limit: 1 } });
+  const rows = await dbRequest('crm_leads', { query: { select: 'id,name,broker_id,deleted_at', id: `eq.${String(leadId)}`, deleted_at: 'not.is.null', limit: 1 } });
   const lead = Array.isArray(rows) ? rows[0] : null;
   if (!lead) return { ok: false, message: 'Cliente excluído não encontrado.' };
   const updated = await dbRequest('crm_leads', { method: 'PATCH', query: { id: `eq.${String(leadId)}`, deleted_at: 'not.is.null' }, prefer: 'return=representation', body: { deleted_at: null, deleted_by: null } });
@@ -1773,9 +1848,9 @@ async function apiRestoreLead(token, leadId) {
 async function apiGetSdrHistory(token, leadId) {
   const actor = await verifyActor(token);
   if (!isUuid(leadId)) throw new HttpError(404, 'Cliente não encontrado ou sem permissão.');
-  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,deleted_at', id: `eq.${String(leadId)}`, limit: 1 } });
+  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,sdr_id,deleted_at', id: `eq.${String(leadId)}`, limit: 1 } });
   const lead = Array.isArray(rows) ? rows[0] : null;
-  if (!lead || (lead.deleted_at && !isAdmin(actor)) || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id })) throw new HttpError(404, 'Cliente não encontrado ou sem permissão.');
+  if (!lead || (lead.deleted_at && !isAdmin(actor)) || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id, sdrId: lead.sdr_id })) throw new HttpError(404, 'Cliente não encontrado ou sem permissão.');
   const history = await dbRequest('crm_sdr_history', { query: { select: '*', lead_id: `eq.${lead.id}`, order: 'at.desc' } });
   return (history || []).map((item) => ({ id: item.id, at: item.at, userName: item.user_name || 'Responsável não identificado', status: item.status || '', feedback: item.feedback || '', source: item.source || '' }));
 }
@@ -1794,6 +1869,17 @@ async function apiSaveLead(token, leadId, payload) {
   const targetBroker = context.users.find((item) => item.id === targetBrokerId && item.role === 'Corretor');
   if (!targetBroker || (!targetBroker.active && (!existing || existing.brokerId !== targetBrokerId))) return { ok: false, message: 'Corretor inválido ou inativo.' };
   if (actor.role === 'Corretor' && targetBrokerId !== actor.id) return { ok: false, message: 'Você só pode cadastrar clientes em sua própria carteira.' };
+  if (Object.prototype.hasOwnProperty.call(values, 'sdrId')) {
+    if (values.sdrId && !context.users.some((u) => u.id === values.sdrId && u.role === 'SDR' && ((u.active && !u.deletedAt) || (existing && existing.sdrId === u.id)))) return { ok: false, message: 'Selecione um SDR ativo.' };
+    if (!values.sdrId) values.sdrId = null;
+  }
+  if (isCreate && !Object.prototype.hasOwnProperty.call(values, 'sdrId')) {
+    const activeSdrs = context.users.filter((u) => u.role === 'SDR' && u.active && !u.deletedAt);
+    if (actor.role === 'SDR') values.sdrId = actor.id;
+    else if (activeSdrs.length === 1) values.sdrId = activeSdrs[0].id;
+  }
+  if (isCreate && actor.role === 'SDR') values.sdrId = actor.id;
+  if (isCreate && !values.sdrId && context.users.some((u) => u.role === 'SDR' && u.active && !u.deletedAt)) return { ok: false, message: 'Selecione o SDR responsável.' };
   const stamp = now();
   const changedFields = Object.keys(values).filter((key) => String(existing && existing[key] !== undefined ? existing[key] : '') !== String(values[key] === undefined || values[key] === null ? '' : values[key]));
   const isSdrContact = !isCreate && actor.role === 'SDR';
@@ -1833,9 +1919,9 @@ async function apiSaveLead(token, leadId, payload) {
 async function apiListLeadAttempts(token, leadId) {
   const actor = await verifyActor(token);
   if (!isUuid(leadId)) throw new HttpError(404, 'Cliente não encontrado ou sem permissão.');
-  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,deleted_at', id: `eq.${leadId}`, limit: 1 } });
+  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,sdr_id,deleted_at', id: `eq.${leadId}`, limit: 1 } });
   const lead = Array.isArray(rows) ? rows[0] : null;
-  if (!lead || lead.deleted_at || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id })) throw new HttpError(404, 'Cliente não encontrado ou sem permissão.');
+  if (!lead || lead.deleted_at || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id, sdrId: lead.sdr_id })) throw new HttpError(404, 'Cliente não encontrado ou sem permissão.');
   const attempts = await dbRequest('crm_lead_attempts', { query: { select: 'id,attempt_number,at,actor_name,status_at_attempt,notes', lead_id: `eq.${lead.id}`, order: 'attempt_number.asc' } });
   return Array.isArray(attempts) ? attempts.map((row) => ({ id: row.id, number: Number(row.attempt_number), at: row.at, actorName: row.actor_name, statusAtAttempt: row.status_at_attempt, notes: row.notes || '' })) : [];
 }
@@ -1844,9 +1930,9 @@ async function apiAddLeadAttempt(token, leadId, notes = '') {
   const actor = await verifyActor(token);
   if (actor.role !== 'SDR' && !isAdmin(actor)) throw new HttpError(403, 'Somente o SDR e os perfis administrativos podem registrar tentativas de contato.');
   if (!isUuid(leadId)) return { ok: false, message: 'Cliente inválido.' };
-  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,status,deleted_at', id: `eq.${leadId}`, limit: 1 } });
+  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,sdr_id,status,deleted_at', id: `eq.${leadId}`, limit: 1 } });
   const lead = Array.isArray(rows) ? rows[0] : null;
-  if (!lead || lead.deleted_at || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id })) return { ok: false, message: 'Cliente não encontrado ou sem permissão.' };
+  if (!lead || lead.deleted_at || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id, sdrId: lead.sdr_id })) return { ok: false, message: 'Cliente não encontrado ou sem permissão.' };
   if (['Desistência','Já comprou'].includes(String(lead.status || ''))) return { ok: false, message: 'Clientes encerrados não recebem novas tentativas de follow-up.' };
   const current = await dbRequest('crm_lead_attempts', { query: { select: 'attempt_number', lead_id: `eq.${leadId}`, order: 'attempt_number.desc', limit: 1 } });
   if (Array.isArray(current) && current.length && Number(current[0].attempt_number) >= 7) return { ok: false, message: 'As sete tentativas já foram registradas. Revise o atendimento e avalie o status do lead.' };
@@ -1861,9 +1947,9 @@ async function apiFlagPhoneIncorrect(token, leadId, notes = '') {
   const actor = await verifyActor(token);
   if (actor.role !== 'SDR') throw new HttpError(403, 'Somente o SDR pode solicitar a correção do telefone.');
   if (!isUuid(leadId)) return { ok: false, message: 'Cliente inválido.' };
-  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,phone,status,sdr_updated_at,phone_correction_required,deleted_at', id: `eq.${leadId}`, limit: 1 } });
+  const rows = await dbRequest('crm_leads', { query: { select: 'id,broker_id,sdr_id,phone,status,sdr_updated_at,phone_correction_required,deleted_at', id: `eq.${leadId}`, limit: 1 } });
   const lead = Array.isArray(rows) ? rows[0] : null;
-  if (!lead || lead.deleted_at) return { ok: false, message: 'Cliente não encontrado.' };
+  if (!lead || lead.deleted_at || !CrmDomain.canReadLead(actor, { id: lead.id, brokerId: lead.broker_id, sdrId: lead.sdr_id })) return { ok: false, message: 'Cliente não encontrado ou sem permissão.' };
   if (lead.phone_correction_required) return { ok: true, message: 'A correção do telefone já está pendente para o corretor responsável.' };
   const stamp = now();
   const note = String(notes || '').trim().slice(0, 1000);
@@ -1887,7 +1973,7 @@ async function apiGetSdrWorklist(token) {
   });
   const timestamp = Date.now();
   const terminal = new Set(['Desistência', 'Já comprou']);
-  const rows = context.leads.filter((lead) => !terminal.has(lead.status)).map((lead) => {
+  const rows = context.leads.filter((lead) => CrmDomain.canReadLead(actor, lead) && !terminal.has(lead.status)).map((lead) => {
     const history = byLead.get(String(lead.id)) || [];
     const latest = history.slice().sort((a, b) => Number(b.attempt_number) - Number(a.attempt_number))[0];
     const attemptAt = latest && latest.at ? latest.at : '';
@@ -1896,7 +1982,7 @@ async function apiGetSdrWorklist(token) {
       : attemptAt || lead.sdrUpdatedAt || lead.createdAt;
     const hoursSinceContact = lastContactAt ? Math.max(0, (timestamp - new Date(lastContactAt).getTime()) / 3600000) : 0;
     const hasContactAttempt = history.length > 0;
-    return { ...lead, attempts: history.length, lastContactAt, hoursSinceContact, needs24hFollowup: hasContactAttempt && hoursSinceContact >= 24, needsDesistanceReview: Boolean(latest && Number(latest.attempt_number) >= 7 && latest.status_at_attempt === lead.status), needsPhoneCorrection: lead.phoneCorrectionRequired };
+    return { ...lead, attempts: history.length, lastContactAt, hoursSinceContact, needs24hFollowup: (hasContactAttempt || Boolean(lead.sdrStatusUpdatedAt)) && hoursSinceContact >= 24, needsDesistanceReview: Boolean(latest && Number(latest.attempt_number) >= 7 && latest.status_at_attempt === lead.status), needsPhoneCorrection: lead.phoneCorrectionRequired };
   });
   return {
     newLeads: rows.filter((lead) => !lead.sdrStatusUpdatedAt).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))),
@@ -2090,8 +2176,8 @@ async function apiListSales(token, filters = {}) {
         id: row.id, internalNumber: row.internal_number, processNumber: row.process_number || '',
         buyerName: row.buyer_name, developmentName: development ? development.name : '',
         soldAt: row.sold_at, unit: row.unit || '', unitValue: Number(row.unit_value || 0),
-        saleStatus: ['Contabilizado','Pendência para contabilização'].includes(row.sale_status) ? row.sale_status : (row.sale_status === 'Cancelada' ? 'Cancelada' : (row.accounted === true ? 'Contabilizado' : 'Pendência para contabilização')),
-        hasPending: row.has_pending === true, isCommissionPaid: brokerCommissionPaid, isCancelledOrDistrato,
+        saleStatus: ['Contabilizado','Pendência para contabilização','Cancelada'].includes(row.sale_status) ? row.sale_status : (row.sale_status === 'Cancelada' ? 'Cancelada' : (row.accounted === true ? 'Contabilizado' : 'Pendência para contabilização')),
+        expectedPaymentDate: row.expected_payment_date || '', updatedAt: row.updated_at || '', hasPending: row.has_pending === true, isCommissionPaid: brokerCommissionPaid, isCancelledOrDistrato,
         brokerCommission, expectedRepass: brokerCommission, receivedRepass: received,
         balanceRepass: Math.round((brokerCommission - received) * 100) / 100, repassStatus,
         receipts: payments.map((item) => ({ amount: item.amount, receivedAt: item.receivedAt, voidedAt: item.voidedAt }))
@@ -2100,7 +2186,7 @@ async function apiListSales(token, filters = {}) {
     return { id: row.id, internalNumber: row.internal_number, processNumber: row.process_number || '', leadId: row.lead_id || '', buyerName: row.buyer_name,
       developmentId: row.development_id || '', developmentName: development ? development.name : '', brokerId: row.broker_id,
       brokerName: broker ? broker.name : 'Corretor inativo', sdrId: row.sdr_id || '', sdrName: sdr ? sdr.name : '', soldAt: row.sold_at, unit: row.unit || '', unitValue: Number(row.unit_value || 0),
-      saleStatus: ['Contabilizado','Pendência para contabilização'].includes(row.sale_status) ? row.sale_status : (row.sale_status === 'Cancelada' ? 'Cancelada' : (row.accounted === true ? 'Contabilizado' : 'Pendência para contabilização')),
+      saleStatus: ['Contabilizado','Pendência para contabilização','Cancelada'].includes(row.sale_status) ? row.sale_status : (row.sale_status === 'Cancelada' ? 'Cancelada' : (row.accounted === true ? 'Contabilizado' : 'Pendência para contabilização')),
       legacySaleStatus: ['Contabilizado','Pendência para contabilização'].includes(row.sale_status) ? '' : row.sale_status,
       hasPending: row.has_pending === true, pendingDescription: row.pending_description || '',
       accounted: row.accounted === true, accountedAt: row.accounted_at || '', commissionRatePct: row.commission_rate_pct === null || row.commission_rate_pct === undefined ? null : Number(row.commission_rate_pct),
@@ -2111,13 +2197,13 @@ async function apiListSales(token, filters = {}) {
       prizeRatePct: row.prize_rate_pct === null || row.prize_rate_pct === undefined ? null : Number(row.prize_rate_pct), grossPrize: Number(row.gross_prize || 0),
       brokerPrize: Number(row.broker_prize || 0), sdrPrize: Number(row.sdr_prize || 0), expectedRepass: brokerCommission,
       receivedRepass: received, balanceRepass: Math.round((brokerCommission - received) * 100) / 100,
-      repassStatus, notes: row.notes || '', deletedAt: row.deleted_at || '', deletedBy: row.deleted_by || '', receipts: payments.sort((a, b) => String(b.receivedAt).localeCompare(String(a.receivedAt))) };
+      repassStatus, expectedPaymentDate: row.expected_payment_date || '', updatedAt: row.updated_at || '', notes: row.notes || '', deletedAt: row.deleted_at || '', deletedBy: row.deleted_by || '', receipts: payments.sort((a, b) => String(b.receivedAt).localeCompare(String(a.receivedAt))) };
   }).sort((a, b) => String(b.soldAt).localeCompare(String(a.soldAt)) || String(b.internalNumber).localeCompare(String(a.internalNumber)));
 }
 
 async function apiSaveSale(token, payload = {}) {
   const actor = await verifyActor(token); requireAdmin(actor);
-  const allowed = ['id','processNumber','leadId','buyerName','developmentId','brokerId','sdrId','soldAt','unit','unitValue','saleStatus','hasPending','pendingDescription','accounted','expectedRepass','repassStatus','notes','commissionRatePct','managerCommissionRatePct','hasPrize','prizeRatePct','isSdrSale'];
+  const allowed = ['id','processNumber','leadId','buyerName','developmentId','brokerId','sdrId','soldAt','unit','unitValue','saleStatus','hasPending','pendingDescription','accounted','expectedRepass','repassStatus','notes','commissionRatePct','managerCommissionRatePct','hasPrize','prizeRatePct','isSdrSale','expectedPaymentDate'];
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some((key) => !allowed.includes(key))) return { ok: false, message: 'Campos da venda inválidos.' };
   const buyerName = String(payload.buyerName || '').trim();
   const processNumber = String(payload.processNumber || '').trim().slice(0, 100);
@@ -2142,6 +2228,8 @@ async function apiSaveSale(token, payload = {}) {
   const existingRows = id ? await dbRequest('crm_sales', { query: { select: '*', id: `eq.${id}`, deleted_at: 'is.null', limit: 1 } }) : null;
   const existing = Array.isArray(existingRows) ? existingRows[0] || null : null;
   if (id && !existing) return { ok: false, message: 'Venda não encontrada.' };
+  const expectedPaymentDate = Object.prototype.hasOwnProperty.call(payload, 'expectedPaymentDate') ? String(payload.expectedPaymentDate || '') : String(existing && existing.expected_payment_date || '');
+  if (expectedPaymentDate && !isValidDateOnly(expectedPaymentDate)) return { ok: false, message: 'Informe uma data prevista válida.' };
   const hasSdrOrigin = Object.prototype.hasOwnProperty.call(payload, 'isSdrSale');
   if (hasSdrOrigin && typeof payload.isSdrSale !== 'boolean') return { ok: false, message: 'Informe se a venda foi originada pelo SDR.' };
   if (!existing && !hasSdrOrigin) return { ok: false, message: 'Informe se a venda foi originada pelo SDR.' };
@@ -2157,7 +2245,7 @@ async function apiSaveSale(token, payload = {}) {
   if (!broker) return { ok: false, message: 'Selecione um corretor ativo.' };
   const sdr = sdrId ? userRows.find((item) => String(item.id) === sdrId && item.role === 'SDR' && ((item.active === true && !item.deleted_at) || (existing && String(existing.sdr_id) === sdrId))) : null;
   if (sdrId && !sdr) return { ok: false, message: 'Selecione um SDR ativo.' };
-  if (!['Contabilizado','Pendência para contabilização'].includes(saleStatus) && !(existing && saleStatus === existing.sale_status)) return { ok: false, message: 'Status da venda inválido.' };
+  if (!['Contabilizado','Pendência para contabilização','Cancelada'].includes(saleStatus) && !(existing && saleStatus === existing.sale_status)) return { ok: false, message: 'Status da venda inválido.' };
   const legacyRepassStatuses = new Set(['AGUARDANDO PJ','LIBERADO P/ REPASSE','IR FUTURO','PENDÊNCIA PARA LIBERAÇÃO DO REPASSE','REPASSE SFH','ANÁLISE DE CRÉDITO','EMISSÃO DE FORMULÁRIOS','FGTS EM DÉBITO','FGTS EM RESSARCIMENTO','FGTS COM ERRO','FORMULÁRIOS EM ASSINATURA','FORMULÁRIOS ASSINADOS','CRITICADO E ENVIADO P/ CONFORMIDADE','PENDÊNCIA DURANTE O REPASSE','INCONFORME','REANÁLISE DA CONFORMIDADE','CONFORME','AGUARDANDO DEMANDA MÍNIMA','CONFIRMAÇÃO DE VALORES COM CLIENTE','EMISSÃO CONFISSÃO DE DÍVIDA / SOLICITAÇÃO DE CONTRATO','CONTRATO EMITIDO','CONTRATO E CONFISSÃO DE DÍVIDA EM ASSINATURA','CONTRATO EM ASSINATURA E CONFISSÃO ASSINADA','CONTRATO ASSINADO E CONFISSÃO PENDENTE','PROBLEMA NA ASSINATURA DO FINANCIAMENTO','CONTRATO E CONFISSÃO ASSINADOS','CHECK-LIST DE REPASSE APTO PARA CONFERENCIA','AGUARDANDO REPACTUAÇÃO','CHECK-LIST DE REPASSE REPROVADO','CHECK-LIST DE REPASSE APROVADO','Aguardando repasse','Em andamento','Repasse parcial','Repasse concluído','Suspenso','Cancelado']);
   const validNewRepass = CRM_CONFIG.repassStatuses.includes(repassStatus);
   const validUnchangedLegacyRepass = existing && repassStatus === existing.repass_status && legacyRepassStatuses.has(repassStatus);
@@ -2204,7 +2292,7 @@ async function apiSaveSale(token, payload = {}) {
   const accounted = saleStatus === 'Contabilizado';
   const stamp = now();
   const values = { process_number: processNumber, lead_id: leadId || null, buyer_name: buyerName, development_id: developmentId, broker_id: brokerId, sdr_id: sdrId || null,
-    sold_at: soldAt, unit, unit_value: unitValue, sale_status: saleStatus, has_pending: payload.hasPending === true,
+    sold_at: soldAt, expected_payment_date: expectedPaymentDate || null, unit, unit_value: unitValue, sale_status: saleStatus, has_pending: payload.hasPending === true,
     is_sdr_sale: isSdrSale,
     pending_description: pendingDescription, accounted, accounted_at: accounted ? (existing && existing.accounted_at || stamp) : null,
     accounted_by: accounted ? (existing && existing.accounted ? existing.accounted_by : actor.id) : null, expected_repass: expectedRepass, repass_status: repassStatus,
@@ -2213,8 +2301,8 @@ async function apiSaveSale(token, payload = {}) {
     has_prize: Boolean(effectiveHasPrize), prize_rate_pct: effectiveHasPrize ? effectivePrizeRate : null, gross_prize: effectiveHasPrize ? effectiveGrossPrize : 0,
     broker_prize: effectiveHasPrize ? effectiveBrokerPrize : 0, sdr_prize: effectiveHasPrize ? effectiveSdrPrize : 0,
     notes, updated_at: stamp, updated_by: actor.id };
-  const before = existing ? { internalNumber: existing.internal_number, processNumber: existing.process_number || '', leadId: existing.lead_id || '', buyerName: existing.buyer_name, developmentId: existing.development_id, brokerId: existing.broker_id, sdrId: existing.sdr_id || '', soldAt: existing.sold_at, unit: existing.unit, unitValue: Number(existing.unit_value), saleStatus: existing.sale_status, hasPending: existing.has_pending, isSdrSale: existing.is_sdr_sale ?? null, pendingDescription: existing.pending_description, accounted: existing.accounted, expectedRepass: Number(existing.expected_repass), commissionRatePct: existing.commission_rate_pct, grossCommission: existing.gross_commission, brokerCommission: existing.broker_commission, managerCommissionRatePct: existing.manager_commission_rate_pct, managerCommissionValue: existing.manager_commission_value, hasPrize: existing.has_prize, prizeRatePct: existing.prize_rate_pct, grossPrize: existing.gross_prize, repassStatus: existing.repass_status, notes: existing.notes } : {};
-  const after = { processNumber, leadId: leadId || '', buyerName, developmentId, brokerId, sdrId, soldAt, unit, unitValue, saleStatus, hasPending: payload.hasPending === true, isSdrSale, pendingDescription, accounted, expectedRepass,
+  const before = existing ? { internalNumber: existing.internal_number, processNumber: existing.process_number || '', leadId: existing.lead_id || '', buyerName: existing.buyer_name, developmentId: existing.development_id, brokerId: existing.broker_id, sdrId: existing.sdr_id || '', soldAt: existing.sold_at, expectedPaymentDate: existing.expected_payment_date || '', unit: existing.unit, unitValue: Number(existing.unit_value), saleStatus: existing.sale_status, hasPending: existing.has_pending, isSdrSale: existing.is_sdr_sale ?? null, pendingDescription: existing.pending_description, accounted: existing.accounted, expectedRepass: Number(existing.expected_repass), commissionRatePct: existing.commission_rate_pct, grossCommission: existing.gross_commission, brokerCommission: existing.broker_commission, managerCommissionRatePct: existing.manager_commission_rate_pct, managerCommissionValue: existing.manager_commission_value, hasPrize: existing.has_prize, prizeRatePct: existing.prize_rate_pct, grossPrize: existing.gross_prize, repassStatus: existing.repass_status, notes: existing.notes } : {};
+  const after = { processNumber, leadId: leadId || '', buyerName, developmentId, brokerId, sdrId, soldAt, expectedPaymentDate, unit, unitValue, saleStatus, hasPending: payload.hasPending === true, isSdrSale, pendingDescription, accounted, expectedRepass,
     commissionRatePct: values.commission_rate_pct, grossCommission: values.gross_commission, brokerCommission: values.broker_commission, sdrCommission: values.sdr_commission,
     managerCommissionRatePct: values.manager_commission_rate_pct, managerCommissionValue: values.manager_commission_value, hasPrize: values.has_prize, prizeRatePct: values.prize_rate_pct, grossPrize: values.gross_prize, repassStatus, notes };
   const changedFields = auditChangedFields(before, after);
@@ -3242,7 +3330,7 @@ async function apiCreateCommissionDocument(token, payload = {}) {
   const saleId = String(payload.saleId || '').trim();
   if (saleId && !isUuid(saleId)) return { ok: false, message: 'Venda vinculada inválida.' };
   if (saleId) {
-    const saleRows = await dbRequest('crm_sales', { query: { select: 'id,broker_id,deleted_at', id: `eq.${saleId}`, limit: 1 } });
+    const saleRows = await dbRequest('crm_sales', { query: { select: 'id,broker_id,sdr_id,deleted_at', id: `eq.${saleId}`, limit: 1 } });
     const sale = Array.isArray(saleRows) ? saleRows[0] : null;
     if (!sale || sale.deleted_at || String(sale.broker_id) !== brokerId) return { ok: false, message: 'A venda precisa pertencer ao corretor selecionado.' };
   }
@@ -3802,7 +3890,7 @@ const api = {
   apiGetReferenceData, apiGetDashboard, apiListLeads, apiGetSdrHistory, apiSaveLead,
   apiGetSdrWorklist, apiListLeadAttempts, apiAddLeadAttempt, apiFlagPhoneIncorrect, apiListAudit,
   apiListUsers, apiSaveUser, apiListArchivedUsers, apiArchiveUser, apiRestoreUser,
-  apiListArchivedLeads, apiArchiveLead, apiRestoreLead,
+  apiListArchivedLeads, apiArchiveLead, apiRestoreLead, apiAssignUnassignedLeads,
   apiListSales, apiSaveSale, apiArchiveSale, apiRestoreSale, apiAddSaleReceipt, apiVoidSaleReceipt, apiListBrokerProfiles, apiSaveBrokerProfile,
   apiListContracts, apiListContractLeads, apiSaveContract, apiGenerateContract, apiGetContractTemplate, apiSaveContractTemplate, apiArchiveContract, apiRestoreContract,
   apiCreateContractUpload, apiConfirmContractSigned, apiGetContractDocument,
@@ -3845,4 +3933,4 @@ export default async (request) => {
   }
 };
 
-export const __test = { normalizeEmail, isUuid, mapUser, mapLead, leadToDb, decodeClaims, signInResult, verifyActor };
+export const __test = { registeredSalesProductionOverlay, normalizeEmail, isUuid, mapUser, mapLead, leadToDb, decodeClaims, signInResult, verifyActor };

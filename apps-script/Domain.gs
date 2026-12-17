@@ -14,8 +14,8 @@ var CrmDomain = (function () {
     'Reprovado pela Caixa'
   ];
   var ADMIN_ROLES = ['Administrador', 'Gerente', 'Coordenador', 'Assistente'];
-  var LEAD_FIELDS = ['name', 'phone', 'developmentId', 'notes', 'sdrFeedback', 'status', 'brokerId'];
-  var BROKER_FIELDS = ['name', 'phone', 'developmentId', 'notes'];
+  var LEAD_FIELDS = ['name', 'phone', 'developmentId', 'notes', 'sdrFeedback', 'status', 'brokerId', 'sdrId', 'urgent'];
+  var BROKER_FIELDS = ['name', 'phone', 'developmentId', 'notes', 'sdrId', 'urgent'];
   var SDR_FIELDS = ['sdrFeedback', 'status'];
   var SDR_CREATE_FIELDS = ['name', 'phone', 'developmentId', 'notes', 'brokerId'];
   var ADMIN_FIELDS = LEAD_FIELDS.slice();
@@ -46,7 +46,9 @@ var CrmDomain = (function () {
 
   function canReadLead(user, lead) {
     if (!user || !lead || user.active === false) return false;
-    if (isAdmin(user) || user.role === 'SDR') return true;
+    if (isAdmin(user)) return true;
+    // Unassigned legacy leads remain shared until management distributes them.
+    if (user.role === 'SDR') return !lead.sdrId || String(user.id) === String(lead.sdrId);
     return user.role === 'Corretor' && String(user.id) === String(lead.brokerId);
   }
 
@@ -55,7 +57,7 @@ var CrmDomain = (function () {
     if (isAdmin(user)) return ADMIN_FIELDS.slice();
     if (user.role === 'SDR' && !isCreate && lead) return SDR_FIELDS.slice();
     if (user.role === 'SDR' && isCreate) return SDR_CREATE_FIELDS.slice();
-    if (user.role === 'Corretor' && (isCreate || canReadLead(user, lead))) return BROKER_FIELDS.slice();
+    if (user.role === 'Corretor' && (isCreate || canReadLead(user, lead))) return isCreate ? BROKER_FIELDS.slice() : BROKER_FIELDS.filter(function (key) { return key !== 'sdrId'; });
     return [];
   }
 
@@ -103,6 +105,11 @@ var CrmDomain = (function () {
       result.status = String(payload.status || '').trim();
       if (STATUS_NAMES.indexOf(result.status) < 0) return { ok: false, error: 'Status de atendimento inválido.' };
     }
+    if (supplied.indexOf('urgent') >= 0) {
+      if (typeof payload.urgent !== 'boolean') return { ok: false, error: 'Urgência inválida.' };
+      result.urgent = payload.urgent;
+    }
+    if (supplied.indexOf('sdrId') >= 0) result.sdrId = String(payload.sdrId || '').trim();
     if (allowed.indexOf('brokerId') >= 0 && supplied.indexOf('brokerId') >= 0) {
       result.brokerId = String(payload.brokerId || '').trim();
       if (!result.brokerId) return { ok: false, error: 'Selecione o corretor responsável.' };

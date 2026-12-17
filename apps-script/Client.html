@@ -20,36 +20,45 @@
     return node;
   }
 
-  function callApi(method, ...args) {
-    const request = (apiMethod, apiArgs) => fetch('/.netlify/functions/crm', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      cache: 'no-store',
-      credentials: 'same-origin',
-      body: JSON.stringify({ method: apiMethod, args: apiArgs })
-    }).then(async (response) => ({ response, result: await response.json().catch(() => ({})) }));
-    return request(method, args).then(async ({ response, result }) => {
-      const refreshable = ['apiLogin', 'apiRefresh', 'apiBootstrapInfo', 'apiBootstrapAdmin', 'apiLogout'];
-      if (response.status === 401 && state.refreshToken && !refreshable.includes(method)) {
-        const refreshed = await request('apiRefresh', [state.refreshToken]);
-        if (refreshed.response.ok && refreshed.result && refreshed.result.ok === true) {
-          state.token = refreshed.result.token;
-          state.refreshToken = refreshed.result.refreshToken;
-          sessionStorage.setItem('crm-session-token', state.token);
-          sessionStorage.setItem('crm-refresh-token', state.refreshToken);
-          if (state.realtimeClient) { try { state.realtimeClient.realtime.setAuth(state.token); } catch (_) { setRealtimeStatus('fallback'); } }
-          const retryArgs = args.slice();
-          retryArgs[0] = state.token;
-          const retry = await request(method, retryArgs);
-          if (!retry.response.ok) throw new Error(retry.result.message || 'Falha ao comunicar com o sistema.');
-          return retry.result;
+  let refreshInFlight = null;
+  const requestApi = (method, args) => fetch('/.netlify/functions/crm', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    cache: 'no-store', credentials: 'same-origin', body: JSON.stringify({ method, args })
+  }).then(async (response) => ({ response, result: await response.json().catch(() => ({})) }));
+
+  async function renewSession() {
+    if (!refreshInFlight) {
+      const refreshToken = state.refreshToken;
+      refreshInFlight = (async () => {
+        const renewed = await requestApi('apiRefresh', [refreshToken]);
+        if (!renewed.response.ok || !renewed.result || renewed.result.ok !== true) {
+          if (renewed.response.status === 401 && state.refreshToken === refreshToken) {
+            state.token = ''; state.refreshToken = '';
+            sessionStorage.removeItem('crm-session-token'); sessionStorage.removeItem('crm-refresh-token');
+          }
+          throw new Error(renewed.response.status === 401 ? 'Sua sessão expirou. Entre novamente para continuar.' : 'Não foi possível renovar a sessão agora. Tente novamente.');
         }
-        state.token = ''; state.refreshToken = '';
-        sessionStorage.removeItem('crm-session-token'); sessionStorage.removeItem('crm-refresh-token');
+        state.token = renewed.result.token; state.refreshToken = renewed.result.refreshToken;
+        sessionStorage.setItem('crm-session-token', state.token);
+        sessionStorage.setItem('crm-refresh-token', state.refreshToken);
+        if (state.realtimeClient) { try { state.realtimeClient.realtime.setAuth(state.token); } catch (_) { setRealtimeStatus('fallback'); } }
+      })().finally(() => { refreshInFlight = null; });
+    }
+    return refreshInFlight;
+  }
+
+  async function callApi(method, ...args) {
+    let { response, result } = await requestApi(method, args);
+    const excluded = ['apiLogin', 'apiRefresh', 'apiBootstrapInfo', 'apiBootstrapAdmin', 'apiLogout'];
+    if (response.status === 401 && state.refreshToken && !excluded.includes(method)) {
+      if (args[0] === state.token) await renewSession();
+      if (state.token) {
+        const retryArgs = args.slice(); retryArgs[0] = state.token;
+        ({ response, result } = await requestApi(method, retryArgs));
       }
-      if (!response.ok) throw new Error(result.message || 'Falha ao comunicar com o sistema.');
-      return result;
-    });
+    }
+    if (!response.ok) throw new Error(result.message || 'Falha ao comunicar com o sistema.');
+    return result;
   }
 
   function toast(message, kind) {
@@ -282,8 +291,7 @@
       state.user = state.refs.user;
       await enterApplication(true);
     } catch (error) {
-      sessionStorage.removeItem('crm-session-token');
-      state.token = '';
+      if (!state.token) { sessionStorage.removeItem('crm-session-token'); sessionStorage.removeItem('crm-refresh-token'); }
     }
   }
 
@@ -744,6 +752,13 @@
     cards.append(kpi('Vendas válidas no mês',data.totals.sales,'Canceladas e distratos excluídos','#15803d'));
     cards.append(kpi('Média de dias sem venda',String(data.health.average),data.health.band.label+' · comparação semanal '+(data.health.trendDirection||(data.health.improved?'melhorando':'piorando')),'#b45309'));
     page.appendChild(cards);
+    if (data.vgv !== null && data.vgv !== undefined && operationsAccess() !== 'broker') {
+      const vgvPanel=el('section','panel');vgvPanel.append(el('h3','','VGV por corretor'),
+        operationsTable([{label:'Corretor'},{label:'Vendas',numeric:true},{label:'VGV cadastrado',numeric:true}],
+          data.byBroker.map((broker)=>[broker.name,broker.sales,brl(broker.vgv||0)]),'520px'));
+      page.appendChild(vgvPanel);
+    }
+
     const vgvPanel=el('section','panel');const vgvHead=el('div','panel-header');const vgvTitle=el('div');
     vgvTitle.append(el('h3','','VGV mensal no ano selecionado'),el('p','','Soma das unidades pela data da venda; cancelamentos e distratos não entram.'));
     vgvHead.append(vgvTitle);vgvPanel.appendChild(vgvHead);
@@ -823,6 +838,7 @@
     const cards = el('section', 'ops-kpi-grid');
     OPERATION_METRICS.forEach((metric) => cards.appendChild(kpi(metric.label, data.totals[metric.id], operationComparisonText(data.comparison[metric.id]), metric.color)));
     cards.appendChild(kpi('Frequências em plantões', data.attendanceByShift.total, operationComparisonText(data.comparison.attendance), '#76502A'));
+    if (data.vgv !== null && data.vgv !== undefined) cards.appendChild(kpi('VGV das vendas cadastradas',brl(data.vgv),'Vendas válidas no período','#93651D'));
     page.appendChild(cards);
 
     const dailyPanel = el('section', 'panel');
@@ -846,10 +862,10 @@
     dailyPanel.appendChild(legend); page.appendChild(dailyPanel);
 
     const goalPanel = el('section', 'panel'); const goalHead = el('div', 'panel-header'); const goalTitle = el('div');
-    goalTitle.append(el('h3', '', 'Progresso das metas'), el('p', '', 'Metas configuradas por corretor para prospecções, visitas e vendas, com ritmo restante por dia e semana.'));
+    goalTitle.append(el('h3', '', 'Progresso das metas'), el('p', '', 'Metas configuradas por corretor para prospecções, visitas, vendas, agendamentos e pastas, com ritmo restante por dia e semana.'));
     goalHead.append(goalTitle, el('span', 'panel-chip', data.period.goalCycle === 'monthly' ? 'Mensal' : 'Semanal')); goalPanel.appendChild(goalHead);
     const goalRows = [];
-    data.goals.forEach((broker) => ['prospections','visits','sales'].forEach((metricId) => {
+    data.goals.forEach((broker) => ['prospections','visits','sales','appointments','folders'].forEach((metricId) => {
       const metric = OPERATION_METRICS.find((item) => item.id === metricId); const item = broker.metrics[metricId];
       let progress = 'Meta não configurada';
       if (item.target !== null) { const pct = item.percent === null ? 0 : item.percent; progress = item.actual + ' / ' + item.target + ' · ' + pct + '% · ' + (item.remaining ? 'faltam ' + item.remaining : item.exceeded ? 'superada em ' + item.exceeded : 'concluída')+(item.remaining?` · ritmo ${item.requiredPerDay}/dia (${item.requiredPerWeek}/semana)`:''); }
@@ -904,7 +920,7 @@
     if (canExportOperations()) actions.appendChild(button('Exportar lançamentos CSV','button-small',()=>exportOperationSection('production',filters)));
     if (canManageOperations()) actions.appendChild(button('Importar CSV','button-small',()=>openOperationsImport('production')));
     const page = operationsPage(() => renderProduction().catch(handleFailure));
-    page.prepend(operationsHeader('Lançamentos de produção', 'Não há limite de quantidade de lançamentos por corretor no mesmo dia. Corretores podem lançar em qualquer data do mês vigente até hoje e editar os próprios registros; contas de gestão designadas podem corrigir os registros da equipe.', actions));
+    page.prepend(operationsHeader('Lançamentos de produção', 'Não há limite de quantidade de lançamentos por corretor no mesmo dia. Corretores podem lançar em qualquer data até hoje e editar os próprios registros; contas de gestão designadas podem corrigir os registros da equipe.', actions));
     page.appendChild(el('div','ops-note','O campo manual preserva o total de vendas informado. Vendas canceladas ou em distrato vinculadas ao mesmo corretor e à mesma data são descontadas automaticamente das vendas válidas, metas e ranking; a contagem original fica preservada para edição e histórico.'));
     const toolbar=el('div','ops-toolbar');const search=document.createElement('input');search.type='search';search.value=state.operationsQuery||'';search.placeholder='Buscar corretor ou observação';search.setAttribute('aria-label','Buscar lançamentos por corretor ou observação');search.className='ops-search';toolbar.append(search,el('p','','A busca inclui corretor, observações e data.'));page.appendChild(toolbar);
     const query=(state.operationsQuery||'').trim().toLocaleLowerCase('pt-BR');const visibleRows=rows.filter((row)=>!query||[row.brokerName,row.notes,row.workDate].some((value)=>String(value||'').toLocaleLowerCase('pt-BR').includes(query)));
@@ -926,18 +942,19 @@
   function openProductionDialog(entry) {
     if (!(canManageOperations() || operationsAccess() === 'broker')) return;
     const dialog = byId('admin-dialog'); const content = byId('admin-dialog-content'); content.replaceChildren();
-    const box = el('div','modal-content'); box.append(el('h2','',entry?'Editar lançamento':'Novo lançamento de produção'),el('p','muted',canManageOperations()?'A gestão pode registrar ou corrigir lançamentos de qualquer data até hoje. Cada alteração será auditada.':'Você pode registrar mais de um lançamento no mesmo dia, sem limite diário de quantidade, em qualquer data do mês vigente até hoje. Cada alteração será auditada.'));
+    const box = el('div','modal-content'); box.append(el('h2','',entry?'Editar lançamento':'Novo lançamento de produção'),el('p','muted',canManageOperations()?'A gestão pode registrar ou corrigir lançamentos de qualquer data até hoje. Cada alteração será auditada.':'Você pode registrar mais de um lançamento no mesmo dia, sem limite diário de quantidade, em qualquer data até hoje. Cada alteração será auditada.'));
     const form = document.createElement('form'); const grid = el('div','form-grid');
     const brokerSelect = makeSelect((state.operationsBrokers || []).filter((item)=>item.active).map((item)=>({label:item.name,value:item.id})), entry ? entry.brokerId : operationsAccess()==='broker' ? state.user.id : '');
     if (operationsAccess()==='broker') { brokerSelect.value=state.user.id; brokerSelect.disabled=true; }
     addField(grid,'Corretor responsável',brokerSelect,true);
-    const date = document.createElement('input'); date.type='date'; date.required=true; date.max=todayBrazil(); if(operationsAccess()==='broker')date.min=todayBrazil().slice(0,7)+'-01'; date.value=entry?entry.workDate:todayBrazil(); addField(grid,'Data do lançamento',date,true);
+    const date = document.createElement('input'); date.type='date'; date.required=true; date.max=todayBrazil(); date.value=entry?entry.workDate:todayBrazil(); addField(grid,'Data do lançamento',date,true);
     const controls = {};
     [['prospections','Prospecções'],['interactions','Interações'],['appointments','Agendamentos'],['visits','Visitas'],['sales','Vendas informadas (base manual)'],['folders','Pastas de documentação encaminhadas']].forEach(([key,label])=>{const input=document.createElement('input');input.type='number';input.min='0';input.max='1000000';input.step='1';input.required=true;input.value=entry?String(key==='sales'?(entry.reportedSales??entry.sales)||0:entry[key]||0):'0';controls[key]=input;addField(grid,label,input);});
     grid.appendChild(el('p','field-hint','Informe o total manual registrado. Se uma venda vinculada for cancelada ou distratada, o CRM desconta esse caso dos resultados válidos, sem sobrescrever o número informado.'));
     const notes=document.createElement('textarea');notes.maxLength=1500;notes.rows=3;notes.value=entry?entry.notes||'':'';addField(grid,'Observações (opcional)',notes,true);
     form.appendChild(grid);const error=el('p','form-error');error.setAttribute('role','alert');form.appendChild(error);const actions=el('div','modal-actions');actions.append(button('Cancelar','',()=>dialog.close()));const save=el('button','button button-primary',entry?'Salvar alterações':'Registrar lançamento');save.type='submit';actions.appendChild(save);form.appendChild(actions);box.appendChild(form);content.appendChild(box);
     form.addEventListener('submit',async(event)=>{event.preventDefault();error.textContent='';save.disabled=true;try{const payload={id:entry?entry.id:'',brokerId:entry?entry.brokerId:brokerSelect.value,workDate:date.value,notes:notes.value};Object.entries(controls).forEach(([key,input])=>payload[key]=input.value);const result=await callApi('apiSaveProduction',state.token,payload);if(!result||result.ok!==true)throw new Error(result&&result.message?result.message:'Não foi possível salvar.');dialog.close();toast(result.message,'success');await renderProduction();}catch(err){error.textContent=err.message||'Não foi possível salvar.';}finally{save.disabled=false;}});
+    preserveFormDraft(dialog,form,'production:'+(entry?entry.id:'new'));
     dialog.showModal();
   }
 
@@ -960,9 +977,9 @@
     const area=byId('content-area');area.replaceChildren();const actions=el('div','ops-actions');
     const cycle=makeSelect([{label:'Todos os ciclos',value:''},{label:'Semanal',value:'weekly'},{label:'Mensal',value:'monthly'}],state.operationsGoalCycle||'');cycle.setAttribute('aria-label','Filtrar metas por ciclo');cycle.onchange=()=>{state.operationsGoalCycle=cycle.value;renderOperationGoals().catch(handleFailure);};
     actions.appendChild(cycle);if(canManageOperations())actions.appendChild(button('Configurar metas da equipe','button-primary',()=>openOperationGoalsBatchDialog(goals)));
-    const page=operationsPage(()=>renderOperationGoals().catch(handleFailure));page.prepend(operationsHeader('Metas de produção','Metas individuais configuradas para prospecções, visitas e vendas, por semana (segunda a domingo) ou mês calendário.',actions));
+    const page=operationsPage(()=>renderOperationGoals().catch(handleFailure));page.prepend(operationsHeader('Metas de produção','Metas individuais configuradas para prospecções, visitas, vendas, agendamentos e pastas, por semana (segunda a domingo) ou mês calendário.',actions));
     page.appendChild(el('div','ops-note','A gestão configura todas as metas da equipe de uma só vez. As revisões são mantidas para consulta; ao excluir uma meta, todas as revisões daquele indicador e período também são removidas, sem registrar histórico da exclusão.'));
-    const values=goals.map((goal)=>{const row=[goal.brokerName,goal.metric==='prospections'?'Prospecções':goal.metric==='visits'?'Visitas':'Vendas',goal.cycle==='weekly'?'Semanal':'Mensal',formatDateOnly(goal.startsOn)+' – '+formatDateOnly(goal.endsOn),goal.target,'v'+goal.revision,goal.isCurrent?'Atual':'Histórico'];if(canManageOperations())row.push(button('Excluir','button-small button-danger',()=>deleteOperationGoal(goal)));return row;});
+    const values=goals.map((goal)=>{const row=[goal.brokerName,(OPERATION_METRICS.find((item)=>item.id===goal.metric)||{}).label||goal.metric,goal.cycle==='weekly'?'Semanal':'Mensal',formatDateOnly(goal.startsOn)+' – '+formatDateOnly(goal.endsOn),goal.target,'v'+goal.revision,goal.isCurrent?'Atual':'Histórico'];if(canManageOperations())row.push(button('Excluir','button-small button-danger',()=>deleteOperationGoal(goal)));return row;});
     const headers=[{label:'Corretor'},{label:'Indicador'},{label:'Ciclo'},{label:'Período'},{label:'Meta',numeric:true},{label:'Versão'},{label:'Situação'}];if(canManageOperations())headers.push({label:'Ação'});
     page.appendChild(operationsTable(headers,values,'900px'));area.appendChild(page);
   }
@@ -973,14 +990,14 @@
 
   function openOperationGoalsBatchDialog(existingGoals) {
     if(!canManageOperations())return;const brokers=(state.operationsBrokers||[]).filter((item)=>item.active);if(!brokers.length){toast('Não há corretores ativos para configurar.','error');return;}
-    const dialog=byId('admin-dialog');const content=byId('admin-dialog-content');content.replaceChildren();const box=el('div','modal-content');box.append(el('h2','','Configurar metas da equipe'),el('p','muted','Preencha prospecções, visitas e vendas para todos os corretores ativos e salve a matriz em uma única operação. As metas anteriores não serão apagadas.'));
+    const dialog=byId('admin-dialog');const content=byId('admin-dialog-content');content.replaceChildren();const box=el('div','modal-content');box.append(el('h2','','Configurar metas da equipe'),el('p','muted','Preencha prospecções, visitas, vendas, agendamentos e pastas para todos os corretores ativos e salve a matriz em uma única operação. As metas anteriores não serão apagadas.'));
     const form=el('form');const controls=el('div','form-grid');const cycle=makeSelect([{label:'Semanal (segunda a domingo)',value:'weekly'},{label:'Mensal (mês calendário)',value:'monthly'}],state.operationsGoalCycle==='monthly'?'monthly':'weekly');const reference=document.createElement('input');reference.type='date';reference.required=true;reference.value=state.operationsGoalReferenceDate||todayBrazil();addField(controls,'Ciclo de metas',cycle);addField(controls,'Data dentro do período',reference);form.appendChild(controls);
-    const hint=el('p','field-hint');const tableWrap=el('div','table-scroll');const table=el('table','data-table');table.style.minWidth='780px';const head=el('thead');const header=el('tr');['Corretor','Prospecções','Visitas','Vendas'].forEach((label)=>header.appendChild(el('th','',label)));head.appendChild(header);table.appendChild(head);const body=el('tbody');table.appendChild(body);tableWrap.appendChild(table);form.appendChild(tableWrap);
+    const hint=el('p','field-hint');const tableWrap=el('div','table-scroll');const table=el('table','data-table');table.style.minWidth='780px';const head=el('thead');const header=el('tr');['Corretor','Prospecções','Visitas','Vendas','Agendamentos','Pastas'].forEach((label)=>header.appendChild(el('th','',label)));head.appendChild(header);table.appendChild(head);const body=el('tbody');table.appendChild(body);tableWrap.appendChild(table);form.appendChild(tableWrap);
     const inputs=new Map();
-    function renderMatrix(){const range=operationGoalPeriod(cycle.value,reference.value);hint.textContent='Período selecionado: '+formatDateOnly(range.start)+' a '+formatDateOnly(range.end)+'. Preencha todos os campos. O sistema criará as revisões em conjunto.';body.replaceChildren();inputs.clear();const current=new Map((existingGoals||[]).filter((item)=>item.isCurrent&&item.cycle===cycle.value&&item.startsOn===range.start&&item.endsOn===range.end).map((item)=>[item.brokerId+'|'+item.metric,item.target]));brokers.forEach((broker)=>{const row=el('tr');row.appendChild(el('td','',broker.name));[['prospections','prospecções'],['visits','visitas'],['sales','vendas']].forEach(([metric])=>{const cell=el('td');const input=document.createElement('input');input.type='number';input.min='1';input.max='1000000';input.step='1';input.required=true;input.inputMode='numeric';input.value=current.has(broker.id+'|'+metric)?String(current.get(broker.id+'|'+metric)):'';input.setAttribute('aria-label','Meta de '+metric+' de '+broker.name);cell.appendChild(input);row.appendChild(cell);inputs.set(broker.id+'|'+metric,input);});body.appendChild(row);});}
+    function renderMatrix(){const range=operationGoalPeriod(cycle.value,reference.value);hint.textContent='Período selecionado: '+formatDateOnly(range.start)+' a '+formatDateOnly(range.end)+'. Preencha todos os campos. O sistema criará as revisões em conjunto.';body.replaceChildren();inputs.clear();const current=new Map((existingGoals||[]).filter((item)=>item.isCurrent&&item.cycle===cycle.value&&item.startsOn===range.start&&item.endsOn===range.end).map((item)=>[item.brokerId+'|'+item.metric,item.target]));brokers.forEach((broker)=>{const row=el('tr');row.appendChild(el('td','',broker.name));[['prospections','prospecções'],['visits','visitas'],['sales','vendas'],['appointments','agendamentos'],['folders','pastas']].forEach(([metric])=>{const cell=el('td');const input=document.createElement('input');input.type='number';input.min='1';input.max='1000000';input.step='1';input.required=true;input.inputMode='numeric';input.value=current.has(broker.id+'|'+metric)?String(current.get(broker.id+'|'+metric)):'';input.setAttribute('aria-label','Meta de '+metric+' de '+broker.name);cell.appendChild(input);row.appendChild(cell);inputs.set(broker.id+'|'+metric,input);});body.appendChild(row);});}
     cycle.addEventListener('change',renderMatrix);reference.addEventListener('change',renderMatrix);renderMatrix();form.appendChild(hint);
     const error=el('p','form-error');error.setAttribute('role','alert');form.appendChild(error);const actions=el('div','modal-actions');actions.append(button('Cancelar','',()=>dialog.close()));const save=el('button','button button-primary','Salvar metas da equipe');save.type='submit';actions.appendChild(save);form.appendChild(actions);box.appendChild(form);content.appendChild(box);
-    form.addEventListener('submit',async(event)=>{event.preventDefault();error.textContent='';const goals=brokers.map((broker)=>({brokerId:broker.id,targets:{prospections:inputs.get(broker.id+'|prospections').value,visits:inputs.get(broker.id+'|visits').value,sales:inputs.get(broker.id+'|sales').value}}));save.disabled=true;try{const result=await callApi('apiSaveOperationGoalsBatch',state.token,{cycle:cycle.value,referenceDate:reference.value,goals});if(!result||result.ok!==true)throw new Error(result&&result.message?result.message:'Não foi possível salvar as metas.');state.operationsGoalCycle=cycle.value;state.operationsGoalReferenceDate=reference.value;dialog.close();toast(result.message,'success');await renderOperationGoals();}catch(err){error.textContent=err.message||'Não foi possível salvar as metas.';}finally{save.disabled=false;}});dialog.showModal();
+    form.addEventListener('submit',async(event)=>{event.preventDefault();error.textContent='';const goals=brokers.map((broker)=>({brokerId:broker.id,targets:Object.fromEntries(['prospections','visits','sales','appointments','folders'].map((metric)=>[metric,inputs.get(broker.id+'|'+metric).value]))}));save.disabled=true;try{const result=await callApi('apiSaveOperationGoalsBatch',state.token,{cycle:cycle.value,referenceDate:reference.value,goals});if(!result||result.ok!==true)throw new Error(result&&result.message?result.message:'Não foi possível salvar as metas.');state.operationsGoalCycle=cycle.value;state.operationsGoalReferenceDate=reference.value;dialog.close();toast(result.message,'success');await renderOperationGoals();}catch(err){error.textContent=err.message||'Não foi possível salvar as metas.';}finally{save.disabled=false;}});dialog.showModal();
   }
 
   function shiftOperationDate(value, offset) {
@@ -1377,7 +1394,7 @@
   }
 
   async function renderLeads(staleOnly, requestedSegment) {
-    const filters = readFilters(staleOnly);
+    const filters = readFilters(false);
     // Follow-up é reservado aos clientes com ao menos uma tentativa registrada.
     // Leads sem primeiro contato permanecem apenas na fila "Novos cadastros".
     const segment = staleOnly ? 'followed' : (requestedSegment || 'all');
@@ -1390,7 +1407,7 @@
     const heading = el('div', 'page-heading'); const title = el('div');
     const newOnly = segment === 'new';
     const closedOnly = segment === 'closed';
-    title.append(el('h2', '', staleOnly ? 'Clientes que precisam de acompanhamento' : newOnly ? 'Cadastros sem atualização de status do SDR' : closedOnly ? 'Clientes encerrados' : 'Carteira de clientes'), el('p', '', staleOnly ? 'Ordenados pelo maior tempo sem atualização do SDR.' : newOnly ? 'A fila mostra clientes cujo status ainda não foi revisado e salvo pelo SDR. Quando ele registrar o contato e salvar o status, o cliente sai desta fila, continua na carteira geral e pode aparecer nos follow-ups.' : closedOnly ? 'Consulta separada dos clientes com status Desistência ou Já comprou. Os registros e históricos continuam preservados.' : state.user.role === 'SDR' ? 'Exibe todos os clientes ativos da equipe, inclusive os que ainda não tiveram o status revisado. Clientes encerrados ficam em tela própria.' : 'A busca considera nome, telefone, corretor, empreendimento, status e período de cadastro. Clientes em Desistência ou Já comprou ficam na tela Clientes encerrados.'));
+    title.append(el('h2', '', staleOnly ? 'Clientes que precisam de acompanhamento' : newOnly ? 'Cadastros sem atualização de status do SDR' : closedOnly ? 'Clientes encerrados' : 'Carteira de clientes'), el('p', '', staleOnly ? 'Contatos já iniciados, disponíveis para continuidade desde o primeiro contato.' : newOnly ? 'A fila mostra clientes cujo status ainda não foi revisado e salvo pelo SDR. Quando ele registrar o contato e salvar o status, o cliente sai desta fila, continua na carteira geral e pode aparecer nos follow-ups.' : closedOnly ? 'Consulta separada dos clientes com status Desistência ou Já comprou. Os registros e históricos continuam preservados.' : state.user.role === 'SDR' ? 'Exibe todos os clientes ativos da equipe, inclusive os que ainda não tiveram o status revisado. Clientes encerrados ficam em tela própria.' : 'A busca considera nome, telefone, corretor, empreendimento, status e período de cadastro. Clientes em Desistência ou Já comprou ficam na tela Clientes encerrados.'));
     heading.appendChild(title);
     if (!staleOnly) {
       const actions = el('div', 'row-actions');
@@ -1399,6 +1416,7 @@
       if (!closedOnly) actions.appendChild(button('Clientes encerrados', 'button-small', () => { state.page = 'closedLeads'; state.pageNumber = 1; setActiveNav(state.page); refreshPage().catch(handleFailure); }));
       if (isAdmin()) {
         actions.appendChild(button('Clientes excluídos', 'button-small', () => { state.page = 'archivedLeads'; state.pageNumber = 1; setActiveNav(state.page); refreshPage().catch(handleFailure); }));
+        actions.appendChild(button('Distribuir contatos sem SDR', 'button-small', openSdrDistribution));
         actions.appendChild(button('Importar CSV', 'button-small', openImportDialog));
         actions.appendChild(button('Exportar CSV', 'button-small', exportLeads));
       }
@@ -1406,7 +1424,7 @@
     }
     area.appendChild(heading);
     if (staleOnly) {
-      const note = el('div', 'followup-note', 'A lista identifica clientes sem atualização do SDR por pelo menos ' + result.staleBusinessDays + ' dias úteis. O alerta de 24 horas também aparece no painel do SDR, incluindo fins de semana.');
+      const note = el('div', 'followup-note', 'Os contatos aparecem após a primeira tentativa ou atualização do SDR. Os alertas de atraso continuam disponíveis no painel.');
       area.appendChild(note);
     }
     const panel = el('section', 'table-panel'); const toolbar = el('div', 'table-toolbar'); const left = el('div');
@@ -1420,7 +1438,9 @@
       const tr = el('tr'); const td = el('td', 'table-empty', staleOnly ? 'Nenhum cliente vencido para follow-up.' : 'Nenhum cliente encontrado.'); td.colSpan = 8; tr.appendChild(td); body.appendChild(tr);
     } else result.items.forEach((lead) => {
       const tr = el('tr');
+      if (lead.deleted) { const cell=el('td','muted','Contato excluído'); cell.colSpan=8; tr.appendChild(cell); body.appendChild(tr); return; }
       const nameCell = el('td'); const nameText = el('span', '', lead.name); nameCell.appendChild(nameText);
+      if (lead.urgent) nameCell.appendChild(el('span','status-pill correction-pill','Urgente'));
       if (lead.phoneCorrectionRequired && (isAdmin() || state.user.role === 'Corretor')) nameCell.appendChild(el('span', 'status-pill correction-pill', 'Telefone pendente'));
       tr.appendChild(nameCell);
       tr.appendChild(el('td', '', lead.phone));
@@ -1437,7 +1457,7 @@
       tr.appendChild(el('td', lead.isStale ? 'stale-age' : '', formatDate(lead.sdrUpdatedAt || lead.createdAt)));
       const action = el('td'); const actionWrap = el('div', 'row-actions');
       actionWrap.appendChild(button('Abrir', 'button-small', () => openLeadDialog(lead)));
-      if (isAdmin() && !staleOnly) actionWrap.appendChild(button('Excluir', 'button-small button-danger', () => archiveLead(lead)));
+      if ((isAdmin() || state.user.role === 'Corretor') && !staleOnly) actionWrap.appendChild(button('Excluir', 'button-small button-danger', () => archiveLead(lead)));
       action.appendChild(actionWrap); tr.appendChild(action);
       body.appendChild(tr);
     });
@@ -1494,7 +1514,7 @@
   }
 
   async function archiveLead(lead) {
-    if (!isAdmin() || !window.confirm('Excluir o cliente ' + lead.name + '? O cadastro e o histórico do SDR serão preservados e poderão ser restaurados pela gestão.')) return;
+    if (!(isAdmin() || state.user.role === 'Corretor') || !window.confirm('Excluir o cliente ' + lead.name + '? O cadastro e o histórico do SDR serão preservados e poderão ser restaurados pela gestão.')) return;
     try {
       const result = await callApi('apiArchiveLead', state.token, lead.id);
       if (!result || result.ok !== true) throw new Error(result && result.message ? result.message : 'Não foi possível excluir o cliente.');
@@ -1544,6 +1564,41 @@
     parent.appendChild(wrapper);
   }
 
+  function openSdrDistribution() {
+    if (!isAdmin()) return;
+    const dialog=byId('admin-dialog');const content=byId('admin-dialog-content');content.replaceChildren();
+    const box=el('div','modal-content');box.append(el('h2','','Distribuir contatos sem SDR'),el('p','muted','Selecione a carteira do corretor e o SDR. Somente contatos ativos sem SDR serão atribuídos, até 500 por vez.'));
+    const form=el('form');const grid=el('div','form-grid');
+    const broker=makeSelect([{label:'Selecione o corretor',value:''},...(state.refs.brokers||[]).filter((u)=>u.active).map((u)=>({label:u.name,value:u.id}))],'');
+    const sdr=makeSelect([{label:'Selecione o SDR',value:''},...(state.refs.sdrs||[]).map((u)=>({label:u.name,value:u.id}))],'');
+    broker.required=true;sdr.required=true;addField(grid,'Corretor',broker);addField(grid,'SDR de destino',sdr);form.appendChild(grid);
+    const message=el('p','field-hint');form.appendChild(message);
+    const actions=el('div','modal-actions');actions.append(button('Cancelar','',()=>dialog.close()));
+    const submit=el('button','button button-primary','Consultar quantidade');submit.type='submit';actions.appendChild(submit);form.appendChild(actions);box.appendChild(form);content.appendChild(box);
+    let count=null;[broker,sdr].forEach((field)=>field.onchange=()=>{count=null;submit.textContent='Consultar quantidade';message.textContent='';});
+    form.onsubmit=async(event)=>{event.preventDefault();submit.disabled=true;try{
+      const payload={brokerId:broker.value,sdrId:sdr.value};if(count!==null)payload.confirmCount=count;
+      const result=await callApi('apiAssignUnassignedLeads',state.token,payload);
+      if(!result.ok)throw new Error(result.message);
+      if(count===null){count=result.count;message.textContent=result.total+' contato(s) sem SDR. '+count+' serão atribuídos nesta operação.';submit.textContent='Confirmar distribuição';submit.disabled=count===0;}
+      else {dialog.close();toast(result.message,'success');await refreshPage(true);}
+    }catch(error){message.textContent=error.message;count=null;submit.textContent='Consultar quantidade';}finally{if(count!==0)submit.disabled=false;}};
+    dialog.showModal();
+  }
+
+  function preserveFormDraft(dialog, form, key) {
+    if (!state.user) return;
+    const storageKey='crm-draft:'+state.user.id+':'+key;
+    const fields=Array.from(form.querySelectorAll('input, textarea, select')).filter((field)=>!['password','file','hidden','submit','button'].includes(field.type)&&!field.disabled);
+    try {
+      const draft=JSON.parse(sessionStorage.getItem(storageKey)||'null');
+      if(draft&&Array.isArray(draft)) fields.forEach((field,index)=>{if(draft[index]!==undefined){if(field.type==='checkbox')field.checked=Boolean(draft[index]);else field.value=String(draft[index]);field.dispatchEvent(new Event('change',{bubbles:true}));}});
+    } catch (_) {}
+    const save=()=>{try{sessionStorage.setItem(storageKey,JSON.stringify(fields.map((field)=>field.type==='checkbox'?field.checked:field.value)));}catch(_){}};
+    form.addEventListener('input',save);form.addEventListener('change',save);
+    dialog.addEventListener('close',()=>{try{sessionStorage.removeItem(storageKey);}catch(_){}},{once:true});
+  }
+
   function openLeadDialog(lead) {
     const isCreate = !lead;
     const admin = isAdmin(); const sdr = state.user.role === 'SDR';
@@ -1558,6 +1613,12 @@
     const notes = document.createElement('textarea'); notes.maxLength = 3000; notes.value = lead ? lead.notes : '';
     const feedback = document.createElement('textarea'); feedback.maxLength = 3000; feedback.value = lead ? lead.sdrFeedback : '';
     const status = makeSelect(state.refs.statuses.map((item) => ({label:item.name,value:item.name})), lead ? lead.status : 'Em contato');
+    const urgent=document.createElement('input'); urgent.type='checkbox'; urgent.checked=Boolean(lead && lead.urgent);
+    const urgentLabel=el('label','checkbox-row');urgentLabel.append(urgent,el('span','','Cliente urgente'));
+    const sdrOptions=(state.refs.sdrs||[]).map((item)=>({label:item.name,value:item.id}));
+    if(lead && lead.sdrId && !sdrOptions.some((item)=>item.value===lead.sdrId))sdrOptions.push({label:'SDR vinculado · inativo',value:lead.sdrId});
+    const selectedSdr=makeSelect([{label:'Selecione o SDR responsável',value:''},...sdrOptions],lead?lead.sdrId||'':sdrOptions.length===1?sdrOptions[0].value:'');
+    selectedSdr.required=isCreate&&sdrOptions.length>0&&!sdrCreate;
     let broker = null;
     if (admin || sdrCreate) broker = makeSelect([{label:'Selecione o corretor responsável',value:''}, ...state.refs.brokers.filter((item) => item.active).map((item) => ({label:item.name,value:item.id}))], lead ? lead.brokerId : '');
 
@@ -1573,6 +1634,8 @@
       addField(grid, 'Empreendimento', development, true);
       if (admin || sdrCreate) addField(grid, 'Corretor responsável', broker, true);
       addField(grid, 'Observações', notes, true);
+      grid.appendChild(urgentLabel);
+      if (admin || isCreate) addField(grid, 'SDR responsável', selectedSdr);
       if (admin) {
         addField(grid, 'Status do atendimento', status);
         addField(grid, 'Feedback do SDR', feedback, true);
@@ -1665,8 +1728,8 @@
       const payload = {};
       if (sdr && lead) { payload.status = status.value; payload.sdrFeedback = feedback.value; }
       else if (sdrCreate) { payload.name = name.value; payload.phone = phone.value; payload.developmentId = development.value; payload.notes = notes.value; payload.brokerId = broker.value; }
-      else if (admin) { payload.name = name.value; payload.phone = phone.value; payload.developmentId = development.value; payload.notes = notes.value; payload.sdrFeedback = feedback.value; payload.status = status.value; payload.brokerId = broker.value; }
-      else { payload.name = name.value; payload.phone = phone.value; payload.developmentId = development.value; payload.notes = notes.value; }
+      else if (admin) { payload.sdrId=selectedSdr.value; payload.urgent=urgent.checked; payload.name = name.value; payload.phone = phone.value; payload.developmentId = development.value; payload.notes = notes.value; payload.sdrFeedback = feedback.value; payload.status = status.value; payload.brokerId = broker.value; }
+      else { payload.name = name.value; payload.phone = phone.value; payload.developmentId = development.value; payload.notes = notes.value; payload.urgent=urgent.checked; if(isCreate)payload.sdrId=selectedSdr.value; }
       try {
         const result = await callApi('apiSaveLead', state.token, lead ? lead.id : '', payload);
         if (!result || result.ok !== true) throw new Error(result && result.message ? result.message : 'Não foi possível salvar.');
@@ -1674,6 +1737,7 @@
       } catch (err) { error.textContent = err.message; }
       finally { save.disabled = false; }
     });
+    preserveFormDraft(dialog,form,'lead:'+(lead?lead.id:'new'));
     dialog.showModal();
     if (lead && historyList) {
       callApi('apiGetSdrHistory', state.token, lead.id).then((entries) => {
@@ -2195,6 +2259,7 @@
     const allRows = await callApi('apiListSales', state.token);
     const isPaid = (item) => item.repassStatus === 'COMISSÃO PAGA' || (Number(item.brokerCommission || 0) > 0 && Number(item.balanceRepass || 0) <= 0);
     const views = [
+      { id: 'all', label: 'Todas as vendas', rows: allRows },
       { id: 'open', label: 'Em andamento', rows: allRows.filter((item) => !isPaid(item) && !item.isCancelledOrDistrato) },
       { id: 'paid', label: 'Comissão paga', rows: allRows.filter((item) => isPaid(item) && !item.isCancelledOrDistrato) },
       { id: 'cancelled', label: 'Canceladas / distrato', rows: allRows.filter((item) => item.isCancelledOrDistrato) }
@@ -2280,6 +2345,7 @@
     const activeRows=allRows.filter((item)=>!item.deletedAt);
     const archivedRows=allRows.filter((item)=>Boolean(item.deletedAt));
     const saleViews=[
+      {id:'all',label:'Todas as vendas',rows:activeRows},
       {id:'open',label:'Em aberto',rows:activeRows.filter((item)=>!item.isCommissionPaid&&!item.isCancelledOrDistrato)},
       {id:'paid',label:'Comissão paga',rows:activeRows.filter((item)=>item.isCommissionPaid&&!item.isCancelledOrDistrato)},
       {id:'cancelled',label:'Canceladas / distrato',rows:activeRows.filter((item)=>item.isCancelledOrDistrato)}
@@ -2310,18 +2376,19 @@
     const developmentOptions=[...new Map(rows.map((item)=>[item.developmentId,item.developmentName])).entries()].sort((a,b)=>String(a[1]).localeCompare(String(b[1]),'pt-BR')).map(([value,label])=>({value,label}));
     const broker=makeSelect([{label:'Todos os corretores',value:''},...brokerOptions],'');broker.setAttribute('aria-label','Filtrar por corretor');
     const development=makeSelect([{label:'Todos os empreendimentos',value:''},...developmentOptions],'');development.setAttribute('aria-label','Filtrar por empreendimento');
-    const saleStatus=makeSelect([{label:'Todos os status de venda',value:''},...['Contabilizado','Pendência para contabilização'].map((value)=>({label:value,value}))],'');saleStatus.setAttribute('aria-label','Filtrar por status da venda');
+    const saleStatus=el('select');saleStatus.multiple=true;saleStatus.size=3;saleStatus.setAttribute('aria-label','Filtrar por múltiplos status da venda');
+    ['Contabilizado','Pendência para contabilização','Cancelada'].forEach((value)=>saleStatus.add(new Option(value,value)));
     const repassStatuses=state.refs.repassStatuses||[];
     const repassStatus=makeSelect([{label:'Todas as fases do repasse',value:''},...repassStatuses.map((value)=>({label:value,value}))],'');repassStatus.setAttribute('aria-label','Filtrar por fase do repasse');
     const addFilter=(label,control,extraClass)=>{const holder=el('div','filter-field '+(extraClass||''));const labelNode=document.createElement('label');labelNode.textContent=label;labelNode.appendChild(control);holder.appendChild(labelNode);filters.appendChild(holder);};
     addFilter('Buscar',search,'filter-search');addFilter('De',from);addFilter('Até',to);addFilter('Corretor',broker);addFilter('Empreendimento',development);addFilter('Status da venda',saleStatus);addFilter('Fase do repasse',repassStatus);
-    const resetButton=button('Limpar filtros','button-small',()=>{search.value='';from.value='';to.value='';broker.value='';development.value='';saleStatus.value='';repassStatus.value='';update();});filters.appendChild(resetButton);area.appendChild(filters);
+    const resetButton=button('Limpar filtros','button-small',()=>{search.value='';from.value='';to.value='';broker.value='';development.value='';Array.from(saleStatus.options).forEach((option)=>option.selected=false);repassStatus.value='';update();});filters.appendChild(resetButton);area.appendChild(filters);
     const filterMessage=el('p','field-hint','');area.appendChild(filterMessage);
     let visibleRows=[];
     const summary = el('section', 'kpi-grid');
     const panel = el('section', 'table-panel'); const scroll = el('div', 'table-scroll'); const table = el('table', 'data-table');
     const head = el('thead'); const header = el('tr'); table.style.minWidth='1420px';
-    ['Nº do processo','Cliente','Empreendimento / unidade','Corretor','Origem da venda','Data da venda','Valor da unidade','Comissão bruta (100%)','SDR selecionado / parte (50%)','Status da venda','Fase do repasse','Ações'].forEach((label) => header.appendChild(el('th','',label)));
+    ['Nº do processo','Cliente','Empreendimento / unidade','Corretor','Origem da venda','Data da venda','Valor da unidade','Comissão bruta (100%)','SDR selecionado / parte (50%)','Status da venda','Fase do repasse','Pendências','Previsto para','Ações'].forEach((label) => header.appendChild(el('th','',label)));
     head.appendChild(header); table.appendChild(head); const body = el('tbody');
     table.appendChild(body); scroll.appendChild(table); panel.appendChild(scroll); area.appendChild(panel);
     function update(){
@@ -2331,7 +2398,7 @@
       visibleRows=invalidRange?[]:rows.filter((item)=>{
         if(start&&item.soldAt<start)return false;if(end&&item.soldAt>end)return false;
         if(broker.value&&item.brokerId!==broker.value)return false;if(development.value&&item.developmentId!==development.value)return false;
-        if(saleStatus.value&&item.saleStatus!==saleStatus.value)return false;if(repassStatus.value&&item.repassStatus!==repassStatus.value)return false;
+        const selectedStatuses=Array.from(saleStatus.selectedOptions).map((option)=>option.value);if(selectedStatuses.length&&!selectedStatuses.includes(item.saleStatus))return false;if(repassStatus.value&&item.repassStatus!==repassStatus.value)return false;
         if(query&&!`${item.processNumber} ${item.buyerName} ${item.unit} ${item.developmentName} ${item.brokerName} ${item.sdrName||''}`.toLocaleLowerCase('pt-BR').includes(query))return false;
         return true;
       });
@@ -2360,7 +2427,7 @@
       visibleRows.forEach((sale)=>{
         const originLabel=sale.isSdrSale===true?(sale.sdrId?'Sim · '+sale.sdrName:'Sim · SDR ainda não selecionado'):sale.isSdrSale===false?'Não · outra origem':'Não informado · registro antigo';
         const sdrShare=sale.isSdrSale!==false&&sale.sdrId?sale.sdrName+'\n'+brl(sale.sdrCommission):'—';
-        const tr=el('tr');tr.append(el('td','',sale.processNumber||'—'),el('td','',sale.buyerName),el('td','',sale.developmentName+(sale.unit?' · '+sale.unit:'')),el('td','',sale.brokerName),el('td','',originLabel),el('td','',formatDateOnly(sale.soldAt)),el('td','',brl(sale.unitValue)),el('td','',brl(sale.grossCommission)),el('td','',sdrShare),el('td','',sale.saleStatus+(sale.hasPending?' · pendência':'')),el('td','',sale.repassStatus));
+        const tr=el('tr');tr.append(el('td','',sale.processNumber||'—'),el('td','',sale.buyerName),el('td','',sale.developmentName+(sale.unit?' · '+sale.unit:'')),el('td','',sale.brokerName),el('td','',originLabel),el('td','',formatDateOnly(sale.soldAt)),el('td','',brl(sale.unitValue)),el('td','',brl(sale.grossCommission)),el('td','',sdrShare),el('td','',sale.saleStatus+(sale.hasPending?' · pendência':'')),el('td','',sale.repassStatus),el('td',sale.hasPending?'stale-age':'',sale.hasPending?(sale.pendingDescription||'Pendência sinalizada'):'Sem pendências'),el('td','',sale.expectedPaymentDate?formatDateOnly(sale.expectedPaymentDate):'—'));
         const action=el('td');const actions=el('div','row-actions');
         if(showArchived){actions.append(button('Restaurar','button-small button-primary',()=>restoreSale(sale)));}
         else {actions.append(button('Editar','button-small',()=>openSaleDialog(sale)));if(sale.receipts.length)actions.append(button('Ver recebimento','button-small',()=>showSaleReceipts(sale)));if(!sale.isCommissionPaid&&!sale.receipts.some((item)=>!item.voidedAt)&&sale.brokerCommission>0)actions.append(button('Lançar recebimento','button-small button-primary',()=>openReceiptDialog(sale)));actions.append(button('Excluir','button-small button-danger',()=>archiveSale(sale)));}
@@ -2411,11 +2478,13 @@
     const managerRate=document.createElement('input');managerRate.type='number';managerRate.step='0.0001';managerRate.min='0';managerRate.max='100';managerRate.value=sale&&sale.managerCommissionRatePct!==null?sale.managerCommissionRatePct:'';
     const hasPrize=document.createElement('input');hasPrize.type='checkbox';hasPrize.checked=sale?sale.hasPrize:false;const prizeLabel=el('label','checkbox-row');prizeLabel.append(hasPrize,el('span','','Há prêmio nesta venda'));
     const prizeRate=document.createElement('input');prizeRate.type='number';prizeRate.step='0.0001';prizeRate.min='0';prizeRate.max='100';prizeRate.value=sale&&sale.prizeRatePct!==null?sale.prizeRatePct:'';prizeRate.disabled=!hasPrize.checked;prizeRate.required=hasPrize.checked;
-    const saleStatus=makeSelect(['Contabilizado','Pendência para contabilização'].map((value)=>({label:value,value})),sale&&sale.saleStatus!=='Cancelada'?sale.saleStatus:'Pendência para contabilização');
-    if(sale&&sale.saleStatus==='Cancelada'){const legacyStatus=new Option('Cancelada · registro histórico','Cancelada',true,true);legacyStatus.disabled=true;saleStatus.add(legacyStatus);}
+    const saleStatus=makeSelect(['Contabilizado','Pendência para contabilização','Cancelada'].map((value)=>({label:value,value})),sale?sale.saleStatus:'Pendência para contabilização');
+    if(sale&&sale.saleStatus==='Cancelada')saleStatus.value='Cancelada';
     const repassOptions=(state.refs.repassStatuses||[]).map((value)=>({label:value,value}));if(sale&&sale.repassStatus&&!repassOptions.some((item)=>item.value===sale.repassStatus))repassOptions.unshift({label:'Fase histórica mantida: '+sale.repassStatus,value:sale.repassStatus});
     const repassStatus=makeSelect(repassOptions,sale?sale.repassStatus:'FASE DO REGISTRO');
     const hasPending=document.createElement('input');hasPending.type='checkbox';hasPending.checked=sale?sale.hasPending:false;const pendingLabel=el('label','checkbox-row');pendingLabel.append(hasPending,el('span','','Possui pendência documental/operacional'));
+    const expectedPaymentDate=document.createElement('input');expectedPaymentDate.type='date';expectedPaymentDate.value=sale?sale.expectedPaymentDate||'':'';
+    if(sale&&sale.updatedAt)readonlyField(grid,'Última atualização',formatDate(sale.updatedAt),true);
     const pendingDescription=document.createElement('textarea');pendingDescription.maxLength=2000;pendingDescription.value=sale?sale.pendingDescription:'';const notes=document.createElement('textarea');notes.maxLength=3000;notes.value=sale?sale.notes:'';
     const preview=el('div','ops-note');
     function updateFinancialPreview(){
@@ -2425,9 +2494,10 @@
       preview.textContent=`Comissão bruta: ${brl(total)} · Corretor: ${brl(brokerPart)}${hasSdr?' · SDR '+(sdr.selectedOptions[0]?.textContent||'selecionado')+' (50%): '+brl(sdrPart):' · Sem SDR selecionado, valor integral para o corretor'}${missingSdr?' · Selecione o SDR para concluir a venda':''} · Gerente: ${brl(managerPart)}${hasPrize.checked?' · Prêmio total: '+brl(prizeTotal)+' (corretor '+brl(brokerPrize)+(hasSdr?' / SDR '+brl(sdrPrize):'')+')':''}${preserved}. A comissão do gerente é adicional.`;
     }
     [unitValue,commissionRate,managerRate,prizeRate].forEach((input)=>input.addEventListener('input',updateFinancialPreview));sdrOrigin.addEventListener('change',()=>{syncSdrField();updateFinancialPreview();});sdr.addEventListener('change',updateFinancialPreview);hasPrize.addEventListener('change',()=>{prizeRate.disabled=!hasPrize.checked;prizeRate.required=hasPrize.checked;updateFinancialPreview();});
-    addField(grid,'Número do processo (opcional)',process);addField(grid,'Cliente / comprador',buyer);addField(grid,'Empreendimento',development);addField(grid,'Corretor responsável',broker);addField(grid,'A venda foi originada pelo SDR?',sdrOrigin);addField(grid,'SDR responsável pela participação',sdr);addField(grid,'Data da venda',date);addField(grid,'Unidade',unit);addField(grid,'Valor da unidade (R$)',unitValue);addField(grid,'Percentual da comissão total (%)',commissionRate);addField(grid,'Percentual da comissão do gerente (%)',managerRate);grid.appendChild(prizeLabel);addField(grid,'Percentual do prêmio sobre o imóvel (%)',prizeRate);addField(grid,'Status da venda',saleStatus);addField(grid,'Fase do repasse',repassStatus);grid.appendChild(preview);grid.append(pendingLabel);addField(grid,'Descrição da pendência',pendingDescription,true);addField(grid,'Observações',notes,true);updateFinancialPreview();
+    addField(grid,'Número do processo (opcional)',process);addField(grid,'Cliente / comprador',buyer);addField(grid,'Empreendimento',development);addField(grid,'Corretor responsável',broker);addField(grid,'A venda foi originada pelo SDR?',sdrOrigin);addField(grid,'SDR responsável pela participação',sdr);addField(grid,'Data da venda',date);addField(grid,'Previsão de pagamento da comissão',expectedPaymentDate);addField(grid,'Unidade',unit);addField(grid,'Valor da unidade (R$)',unitValue);addField(grid,'Percentual da comissão total (%)',commissionRate);addField(grid,'Percentual da comissão do gerente (%)',managerRate);grid.appendChild(prizeLabel);addField(grid,'Percentual do prêmio sobre o imóvel (%)',prizeRate);addField(grid,'Status da venda',saleStatus);addField(grid,'Fase do repasse',repassStatus);grid.appendChild(preview);grid.append(pendingLabel);addField(grid,'Descrição da pendência',pendingDescription,true);addField(grid,'Observações',notes,true);updateFinancialPreview();
     form.appendChild(grid);const error=el('p','form-error');error.setAttribute('role','alert');form.appendChild(error);const actions=el('div','modal-actions');actions.append(button('Cancelar','',()=>dialog.close()));const save=el('button','button button-primary','Salvar venda');save.type='submit';actions.appendChild(save);form.appendChild(actions);box.appendChild(form);content.appendChild(box);
-    form.addEventListener('submit',async(event)=>{event.preventDefault();error.textContent='';save.disabled=true;try{if(sdrOrigin.value==='true'&&!sdr.value)throw new Error('Selecione o SDR participante da venda.');const result=await callApi('apiSaveSale',state.token,{id:sale?sale.id:'',processNumber:process.value,buyerName:buyer.value,developmentId:development.value,brokerId:broker.value,sdrId:sdr.value,soldAt:date.value,unit:unit.value,unitValue:currencyPayload(unitValue),expectedRepass:sale?sale.expectedRepass:'',saleStatus:saleStatus.value,repassStatus:repassStatus.value,commissionRatePct:commissionRate.value,managerCommissionRatePct:managerRate.value,hasPrize:hasPrize.checked,prizeRatePct:prizeRate.value,hasPending:hasPending.checked,pendingDescription:pendingDescription.value,isSdrSale:sdrOrigin.value==='true',notes:notes.value});if(!result||result.ok!==true)throw new Error(result&&result.message?result.message:'Não foi possível salvar a venda.');dialog.close();toast(result.message,'success');await renderSales();}catch(err){error.textContent=err.message||'Não foi possível salvar.';}finally{save.disabled=false;}});
+    form.addEventListener('submit',async(event)=>{event.preventDefault();error.textContent='';save.disabled=true;try{if(sdrOrigin.value==='true'&&!sdr.value)throw new Error('Selecione o SDR participante da venda.');const result=await callApi('apiSaveSale',state.token,{id:sale?sale.id:'',processNumber:process.value,buyerName:buyer.value,developmentId:development.value,brokerId:broker.value,sdrId:sdr.value,soldAt:date.value,expectedPaymentDate:expectedPaymentDate.value,unit:unit.value,unitValue:currencyPayload(unitValue),expectedRepass:sale?sale.expectedRepass:'',saleStatus:saleStatus.value,repassStatus:repassStatus.value,commissionRatePct:commissionRate.value,managerCommissionRatePct:managerRate.value,hasPrize:hasPrize.checked,prizeRatePct:prizeRate.value,hasPending:hasPending.checked,pendingDescription:pendingDescription.value,isSdrSale:sdrOrigin.value==='true',notes:notes.value});if(!result||result.ok!==true)throw new Error(result&&result.message?result.message:'Não foi possível salvar a venda.');dialog.close();toast(result.message,'success');await renderSales();}catch(err){error.textContent=err.message||'Não foi possível salvar.';}finally{save.disabled=false;}});
+    preserveFormDraft(dialog,form,'sale:'+(sale?sale.id:'new'));
     dialog.showModal();
   }
 

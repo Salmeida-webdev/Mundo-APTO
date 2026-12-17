@@ -244,12 +244,12 @@ test('agenda tem campos obrigatórios mínimos, compromissos agrupados por dia e
   assert.match(appointment,/state\.appointmentsTab/);
 });
 
-test('lançamentos do corretor permitem qualquer dia do mês vigente sem bloquear vários registros no dia', () => {
-  assert.match(client,/Você pode registrar mais de um lançamento no mesmo dia, sem limite diário de quantidade, em qualquer data do mês vigente até hoje/);
-  assert.match(client,/date\.min=todayBrazil\(\)\.slice\(0,7\)\+'-01'/);
+test('lançamentos do corretor permitem datas anteriores sem bloquear vários registros no dia', () => {
+  assert.match(client,/Você pode registrar mais de um lançamento no mesmo dia, sem limite diário de quantidade, em qualquer data até hoje/);
+  assert.doesNotMatch(client,/date\.min=todayBrazil\(\)\.slice\(0,7\)/);
   assert.match(client,/Novo lançamento/);
-  assert.match(backend,/if \(access === 'broker' && workDate < monthStart\)/);
-  assert.doesNotMatch(backend,/somente na data de hoje/);
+  assert.doesNotMatch(backend,/workDate < monthStart/);
+  assert.match(backend,/workDate > today/);
 });
 
 test('recibos permitem selecionar várias vendas mantendo validação do corretor e limite seguro', () => {

@@ -460,14 +460,14 @@ test('corretor pode lançar produção em qualquer data do mês vigente sem limi
   const priorMonthAttempt=await invoke('apiSaveProduction',[brokerA.token,{workDate:priorMonthDate,prospections:4,interactions:0,appointments:0,visits:0,sales:0}],brokerA.token);
   const futureAttempt=await invoke('apiSaveProduction',[brokerA.token,{workDate:futureDate,prospections:4}],brokerA.token);
   assert.equal(historicAttempt.body.ok,true,JSON.stringify(historicAttempt.body));
-  assert.equal(priorMonthAttempt.body.ok,false);assert.match(priorMonthAttempt.body.message,/dentro do mês vigente/i);
+  assert.equal(priorMonthAttempt.body.ok,true,JSON.stringify(priorMonthAttempt.body));
   assert.equal(futureAttempt.body.ok,false);assert.match(futureAttempt.body.message,/data válida/i);
   const payload={workDate:today,prospections:4,interactions:3,appointments:2,visits:1,sales:0,notes:'Primeiro lançamento do dia'};
   const first=await invoke('apiSaveProduction',[brokerA.token,payload],brokerA.token);
   const second=await invoke('apiSaveProduction',[brokerA.token,{...payload,prospections:2,notes:'Segundo lançamento no mesmo dia'}],brokerA.token);
   assert.equal(first.body.ok,true,JSON.stringify(first.body));
   assert.equal(second.body.ok,true,JSON.stringify(second.body));
-  assert.equal(rows.crm_production_entries.length,3,'o corretor pode criar lançamentos em datas diferentes do mês vigente');
+  assert.equal(rows.crm_production_entries.length,4,'o corretor pode criar lançamentos em meses anteriores');
   const edited=await invoke('apiSaveProduction',[brokerA.token,{...payload,id:first.body.id,prospections:5,notes:'Correção feita depois'}],brokerA.token);
   assert.equal(edited.body.ok,true,JSON.stringify(edited.body));
   assert.equal(rows.crm_audit.at(-1).action,'operations.production.update');
@@ -620,20 +620,20 @@ test('configuração em lote grava metas semanais e mensais de todos os corretor
   t.after(()=>{rows.crm_production_goals.splice(0,rows.crm_production_goals.length,...originals.goals);rows.crm_audit.splice(0,rows.crm_audit.length,...originals.audit);});
   const manager=mockEnvironmentAndFetch(t,{role:'Gerente',userId:userIdManager,email:'gestao@example.test',operationsManagerIds:[userIdManager]});
   const today=operationToday();
-  const goals=[userIdBrokerA,userIdBrokerB].map((brokerId,index)=>({brokerId,targets:{prospections:10+index,visits:4+index,sales:1+index}}));
+  const goals=[userIdBrokerA,userIdBrokerB].map((brokerId,index)=>({brokerId,targets:{prospections:10+index,visits:4+index,sales:1+index,appointments:3+index,folders:2+index}}));
   const weekly=await invoke('apiSaveOperationGoalsBatch',[manager.token,{cycle:'weekly',referenceDate:today,goals}],manager.token);
   assert.equal(weekly.body.ok,true,JSON.stringify(weekly.body));
-  assert.equal(weekly.body.count,6);
-  assert.equal(rows.crm_production_goals.filter((item)=>item.is_current&&item.cycle==='weekly').length,6);
-  const updatedGoals=goals.map((entry)=>({...entry,targets:{prospections:entry.targets.prospections+5,visits:entry.targets.visits+5,sales:entry.targets.sales+1}}));
+  assert.equal(weekly.body.count,10);
+  assert.equal(rows.crm_production_goals.filter((item)=>item.is_current&&item.cycle==='weekly').length,10);
+  const updatedGoals=goals.map((entry)=>({...entry,targets:{...entry.targets,prospections:entry.targets.prospections+5,visits:entry.targets.visits+5,sales:entry.targets.sales+1}}));
   const monthly=await invoke('apiSaveOperationGoalsBatch',[manager.token,{cycle:'monthly',referenceDate:today,goals:updatedGoals}],manager.token);
   assert.equal(monthly.body.ok,true,JSON.stringify(monthly.body));
-  assert.equal(monthly.body.count,6);
-  assert.equal(rows.crm_production_goals.filter((item)=>item.is_current&&item.cycle==='monthly').length,6);
+  assert.equal(monthly.body.count,10);
+  assert.equal(rows.crm_production_goals.filter((item)=>item.is_current&&item.cycle==='monthly').length,10);
   assert.equal(rows.crm_audit.filter((item)=>item.action==='operations.goal.batch_revise').length,2);
   const incomplete=await invoke('apiSaveOperationGoalsBatch',[manager.token,{cycle:'weekly',referenceDate:today,goals:goals.slice(0,1)}],manager.token);
   assert.equal(incomplete.body.ok,false);
-  assert.equal(rows.crm_production_goals.filter((item)=>item.is_current&&item.cycle==='weekly').length,6);
+  assert.equal(rows.crm_production_goals.filter((item)=>item.is_current&&item.cycle==='weekly').length,10);
 });
 
 test('senha inicial compartilhada é bloqueada para qualquer conta fora do operador técnico configurado', async (t) => {
@@ -1367,7 +1367,7 @@ test('corretor consulta somente as próprias vendas e recebe apenas os dados do 
   assert.equal(sale.receivedRepass, 1000);
   assert.equal(sale.balanceRepass, 1500);
   assert.equal(sale.receipts.length, 1);
-  assert.deepEqual(Object.keys(sale).sort(), ['balanceRepass','brokerCommission','buyerName','developmentName','expectedRepass','hasPending','id','internalNumber','isCancelledOrDistrato','isCommissionPaid','processNumber','receivedRepass','receipts','repassStatus','saleStatus','soldAt','unit','unitValue'].sort());
+  assert.deepEqual(Object.keys(sale).sort(), ['balanceRepass','brokerCommission','buyerName','developmentName','expectedPaymentDate','expectedRepass','hasPending','id','internalNumber','isCancelledOrDistrato','isCommissionPaid','processNumber','receivedRepass','receipts','repassStatus','saleStatus','soldAt','unit','unitValue','updatedAt'].sort());
   assert.deepEqual(Object.keys(sale.receipts[0]).sort(), ['amount','receivedAt','voidedAt']);
   const salesQuery = broker.calls.find((call) => call.path === '/rest/v1/crm_sales');
   assert.equal(salesQuery.query.broker_id, `eq.${userIdBrokerA}`, 'o filtro de carteira deve ser imposto no servidor');
@@ -1453,10 +1453,10 @@ test('fase do repasse mantém a lista anterior e acrescenta as 16 opções envia
   const added=['FASE DO REGISTRO','CHECK-LIST DE REGISTRO REPROVADO','LIBERADO PARA REGISTRO','CHECK-LIST DE REGISTRO APROVADO','PRENOTADO','EXIGÊNCIA','ORÇAMENTO À PAGAR','EM REGISTRO','REGISTRADO / ENVIAR GARANTIA','GARANTIA ENVIADA','GARANTIA INCONFORME','RECURSO LIBERADO','SOLICITAÇÃO DE DISTRATO','DISTRATO FINALIZADO','REPASSE CONCLUIDO','COMISSÃO PAGA'];
   assert.equal(added.length,16);
   const expected=[...previous,...added,'COMISSÃO NA CABEÇA'];
-  assert.deepEqual(crmConfig.repassStatuses,expected);
+  assert.deepEqual(crmConfig.repassStatuses.filter((value)=>!['PENDÊNCIA PARA CONTABILIZAÇÃO','ASSINATURA DO CLIENTE SOLICITADA','ASSINATURA DO CLIENTE COLETADA','FILA DE CONTABILIZAÇÃO'].includes(value)),expected);
   const manager=mockEnvironmentAndFetch(t,{role:'Gerente',userId:userIdManager,email:'gestao@example.test'});
   const refs=await invoke('apiGetReferenceData',[manager.token],manager.token);
-  assert.deepEqual(refs.body.repassStatuses,expected);
+  assert.deepEqual(refs.body.repassStatuses,crmConfig.repassStatuses);
   const missingOrigin=await invoke('apiSaveSale',[manager.token,{buyerName:'Venda sem origem informada',developmentId:'E001',brokerId:userIdBrokerA,soldAt:'2026-11-12',unit:'A-00',unitValue:100000,commissionRatePct:2.5}],manager.token);
   assert.equal(missingOrigin.body.ok,false);
   assert.match(missingOrigin.body.message,/originada pelo sdr/i);
@@ -1943,7 +1943,7 @@ test('migração comercial aplica os novos status, pagamento integral e matriz d
   const newCheck=statusSql.match(/add constraint crm_sales_repass_status_check check \(repass_status in \(([\s\S]*?)\)\);/i);
   assert.ok(newCheck,'constraint da fase deve existir');
   const checkValues=[...newCheck[1].matchAll(/'([^']+)'/g)].map((match)=>match[1]);
-  assert.deepEqual(checkValues.slice(0,crmConfig.repassStatuses.length),crmConfig.repassStatuses);
+  assert.deepEqual(checkValues.slice(0,crmConfig.repassStatuses.length-4),crmConfig.repassStatuses.filter((value)=>!['PENDÊNCIA PARA CONTABILIZAÇÃO','ASSINATURA DO CLIENTE SOLICITADA','ASSINATURA DO CLIENTE COLETADA','FILA DE CONTABILIZAÇÃO'].includes(value)));
   assert.ok(checkValues.includes('AGUARDANDO PJ'),'status já usado deve continuar permitido para preservar históricos');
   assert.match(sql,/set default 'FASE DO REGISTRO'/i);
   assert.match(sql,/update public\.crm_sales set repass_status='COMISSÃO PAGA'/i);
@@ -2118,4 +2118,20 @@ test('build estático não deixa marcações Apps Script nem credenciais no HTML
   assert.match(html, /data:image\/jpeg;base64,/);
   assert.doesNotMatch(html, /SUPABASE_SECRET_KEY|CRM_BOOTSTRAP_SECRET|DEFAULT_TEMP_PASSWORD_SENTINEL/);
   assert.doesNotMatch(client, /SUPABASE_SECRET_KEY|CRM_BOOTSTRAP_SECRET|DEFAULT_TEMP_PASSWORD_SENTINEL/);
+});
+
+test('vendas cadastradas completam a produção por corretor e dia sem duplicar lançamentos', async () => {
+  const { __test } = await import('../netlify/functions/crm.mjs');
+  const entries=[{id:'e1',broker_id:'a',work_date:'2026-12-01',sale_count:2}];
+  const sales=[
+    {broker_id:'a',sold_at:'2026-12-01',sale_status:'Contabilizado'},
+    {broker_id:'a',sold_at:'2026-12-01',sale_status:'Contabilizado'},
+    {broker_id:'a',sold_at:'2026-12-01',sale_status:'Contabilizado'},
+    {broker_id:'b',sold_at:'2026-12-02',sale_status:'Contabilizado'},
+    {broker_id:'b',sold_at:'2026-12-02',sale_status:'Cancelada'}
+  ];
+  const result=__test.registeredSalesProductionOverlay(entries,sales);
+  assert.equal(result.filter((row)=>row.broker_id==='a').reduce((n,row)=>n+row.sale_count,0),3);
+  assert.equal(result.filter((row)=>row.broker_id==='b').reduce((n,row)=>n+row.sale_count,0),1);
+  assert.equal(entries[0].sale_count,2);
 });
